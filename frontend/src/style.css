@@ -876,6 +876,18 @@ footer {
   flex-wrap: wrap;
 }
 
+.filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.export-id-toggle {
+  margin: 0;
+  white-space: nowrap;
+}
+
 .filter-pill {
   padding: 7px 12px;
   border-radius: 20px;

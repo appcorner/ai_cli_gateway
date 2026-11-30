@@ -14,6 +14,7 @@ import {
   MessageCircle,
   Copy,
   Check,
+  Download,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -96,6 +97,125 @@ function formatDate(value) {
   return new Date(ts).toLocaleString();
 }
 
+function formatSqlTimestamp(value) {
+  let date = new Date();
+  if (value) {
+    const ts = typeof value === 'number' && value < 1e12 ? value * 1000 : value;
+    const parsed = new Date(ts);
+    if (!Number.isNaN(parsed.getTime())) {
+      date = parsed;
+    }
+  }
+  const iso = date.toISOString();
+  // Convert YYYY-MM-DDTHH:mm:ss.sssZ -> YYYY-MM-DD HH:mm:ss.sss000
+  return iso.replace('T', ' ').replace('Z', '000');
+}
+
+function toN8nMessagePayload(msg) {
+  const isAi = msg.role === 'assistant' || msg.role === 'ai';
+  const content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+  if (isAi) {
+    return {
+      type: 'ai',
+      content,
+      tool_calls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
+      additional_kwargs: msg.additional_kwargs || {},
+      response_metadata: msg.response_metadata || {},
+      invalid_tool_calls: Array.isArray(msg.invalid_tool_calls) ? msg.invalid_tool_calls : [],
+    };
+  }
+  return {
+    type: 'human',
+    content,
+    additional_kwargs: msg.additional_kwargs || {},
+    response_metadata: msg.response_metadata || {},
+  };
+}
+
+function escapeSqlLiteral(value) {
+  return String(value ?? '').replace(/'/g, "''");
+}
+
+function escapeCsvCell(value) {
+  const str = String(value ?? '');
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildN8nSqlExport(session, messages, includeSerialId = false) {
+  const sessionId = session.id;
+  const createdAt = formatSqlTimestamp(session.updated_at || session.created_at);
+  const lines = [
+    'CREATE TABLE IF NOT EXISTS "n8n_chat_histories" (',
+    '\t"id" SERIAL NOT NULL,',
+    '\t"session_id" VARCHAR(255) NOT NULL,',
+    '\t"message" JSONB NOT NULL,',
+    '\t"created_at" TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,',
+    '\tPRIMARY KEY ("id")',
+    ');',
+    '',
+    `-- Dumping data for table public.n8n_chat_histories: ${messages.length} rows`,
+    '/*!40000 ALTER TABLE "n8n_chat_histories" DISABLE KEYS */;',
+  ];
+
+  if (messages.length > 0) {
+    const columns = includeSerialId
+      ? '("id", "session_id", "message", "created_at")'
+      : '("session_id", "message", "created_at")';
+    lines.push(`INSERT INTO "n8n_chat_histories" ${columns} VALUES`);
+    messages.forEach((msg, idx) => {
+      const payloadJson = JSON.stringify(toN8nMessagePayload(msg));
+      const rowCreatedAt = formatSqlTimestamp(msg.created_at || createdAt);
+      const suffix = idx === messages.length - 1 ? ';' : ',';
+      if (includeSerialId) {
+        lines.push(
+          `\t(${idx + 1}, '${escapeSqlLiteral(sessionId)}', '${escapeSqlLiteral(payloadJson)}', '${escapeSqlLiteral(rowCreatedAt)}')${suffix}`
+        );
+      } else {
+        lines.push(
+          `\t('${escapeSqlLiteral(sessionId)}', '${escapeSqlLiteral(payloadJson)}', '${escapeSqlLiteral(rowCreatedAt)}')${suffix}`
+        );
+      }
+    });
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+function buildN8nCsvExport(session, messages, includeSerialId = false) {
+  const sessionId = session.id;
+  const createdAt = formatSqlTimestamp(session.updated_at || session.created_at);
+  const headers = includeSerialId
+    ? ['id', 'session_id', 'message', 'created_at']
+    : ['session_id', 'message', 'created_at'];
+  const rows = [headers.join(',')];
+
+  messages.forEach((msg, idx) => {
+    const payloadJson = JSON.stringify(toN8nMessagePayload(msg));
+    const rowCreatedAt = formatSqlTimestamp(msg.created_at || createdAt);
+    const cells = includeSerialId
+      ? [idx + 1, sessionId, payloadJson, rowCreatedAt]
+      : [sessionId, payloadJson, rowCreatedAt];
+    rows.push(cells.map(escapeCsvCell).join(','));
+  });
+
+  return rows.join('\r\n') + '\r\n';
+}
+
+function triggerFileDownload(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 function UsageWindow({ title, windowData }) {
   if (!windowData) return null;
   const used = windowData.used_percent;
@@ -165,6 +285,8 @@ function App() {
   const [sessionId, setSessionId] = useState('');
   const [saveSession, setSaveSession] = useState(false);
   const [copiedSessionId, setCopiedSessionId] = useState(false);
+  const [exportIncludeId, setExportIncludeId] = useState(false);
+  const [exportingSessionKey, setExportingSessionKey] = useState('');
 
   const [savedSystemPrompts, setSavedSystemPrompts] = useState(() => {
     try {
@@ -563,6 +685,44 @@ function App() {
       setError(e.message);
     } finally {
       setHistoryLoading(false);
+    }
+  };
+
+  const exportSession = async (session, format = 'sql') => {
+    const { id, provider: sessionProvider = 'openai' } = session;
+    const targetDescriptor = providerMap[sessionProvider];
+    const mode =
+      session.mode ||
+      targetDescriptor?.capabilities?.default_mode ||
+      'chat';
+    const sessionKey = `${sessionProvider}:${mode}:${id}:${format}`;
+    setExportingSessionKey(sessionKey);
+    setError('');
+    try {
+      const history = await request(
+        `/admin/sessions/${encodeURIComponent(id)}?mode=${mode}&provider=${sessionProvider}`
+      );
+      const messages = Array.isArray(history.messages) ? history.messages : [];
+      const safeName = String(id).replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (format === 'csv') {
+        const csvContent = buildN8nCsvExport(session, messages, exportIncludeId);
+        triggerFileDownload(
+          `n8n_chat_histories_${safeName}.csv`,
+          csvContent,
+          'text/csv;charset=utf-8;'
+        );
+      } else {
+        const sqlContent = buildN8nSqlExport(session, messages, exportIncludeId);
+        triggerFileDownload(
+          `n8n_chat_histories_${safeName}.sql`,
+          sqlContent,
+          'application/sql;charset=utf-8;'
+        );
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setExportingSessionKey('');
     }
   };
 
@@ -1249,13 +1409,26 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <input
-                  className="search-input"
-                  type="search"
-                  value={sessionQuery}
-                  onChange={(e) => setSessionQuery(e.target.value)}
-                  placeholder="Filter by ID, model, or title…"
-                />
+                <div className="filter-controls">
+                  <label
+                    className="session-toggle export-id-toggle"
+                    title="เปิดเพื่อใส่คอลัมน์ id รันเลข 1, 2, 3... ใน SQL INSERT และ CSV (หากปิดจะปล่อยให้ SERIAL รันอัตโนมัติ)"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeId}
+                      onChange={(e) => setExportIncludeId(e.target.checked)}
+                    />
+                    Include serial <code>id</code> (1..N)
+                  </label>
+                  <input
+                    className="search-input"
+                    type="search"
+                    value={sessionQuery}
+                    onChange={(e) => setSessionQuery(e.target.value)}
+                    placeholder="Filter by ID, model, or title…"
+                  />
+                </div>
               </div>
 
               <div className="table-scroll">
@@ -1271,41 +1444,74 @@ function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredSessions.map((s) => (
-                      <tr
-                        key={`${s.provider || 'openai'}:${s.mode || ''}:${s.id}`}
-                      >
-                        <td>
-                          {getProviderLabel(s.provider || 'openai')}
-                          {s.mode ? ` · ${s.mode}` : ''}
-                        </td>
-                        <td title={s.id}>
-                          <code>{s.id.slice(0, 8)}</code>
-                        </td>
-                        <td title={s.title || ''}>
-                          {s.title ? s.title.slice(0, 60) : '—'}
-                        </td>
-                        <td>{formatDate(s.updated_at)}</td>
-                        <td>{s.model || '—'}</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="secondary session-action"
-                            onClick={() => continueSession(s)}
-                          >
-                            <MessageCircle size={15} /> Continue
-                          </button>{' '}
-                          <button
-                            type="button"
-                            className="ghost danger session-action"
-                            onClick={() => deleteSession(s)}
-                            title="Delete session"
-                          >
-                            <Trash2 size={16} /> Delete
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredSessions.map((s) => {
+                      const sessionProvider = s.provider || 'openai';
+                      const targetDescriptor = providerMap[sessionProvider];
+                      const sessionMode =
+                        s.mode ||
+                        targetDescriptor?.capabilities?.default_mode ||
+                        'chat';
+                      const baseKey = `${sessionProvider}:${sessionMode}:${s.id}`;
+                      const isExportingSql = exportingSessionKey === `${baseKey}:sql`;
+                      const isExportingCsv = exportingSessionKey === `${baseKey}:csv`;
+                      const isExportingAny = isExportingSql || isExportingCsv;
+
+                      return (
+                        <tr
+                          key={`${s.provider || 'openai'}:${s.mode || ''}:${s.id}`}
+                        >
+                          <td>
+                            {getProviderLabel(s.provider || 'openai')}
+                            {s.mode ? ` · ${s.mode}` : ''}
+                          </td>
+                          <td title={s.id}>
+                            <code>{s.id.slice(0, 8)}</code>
+                          </td>
+                          <td title={s.title || ''}>
+                            {s.title ? s.title.slice(0, 60) : '—'}
+                          </td>
+                          <td>{formatDate(s.updated_at)}</td>
+                          <td>{s.model || '—'}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="secondary session-action"
+                              onClick={() => continueSession(s)}
+                            >
+                              <MessageCircle size={15} /> Continue
+                            </button>{' '}
+                            <button
+                              type="button"
+                              className="secondary session-action"
+                              disabled={isExportingAny}
+                              onClick={() => exportSession(s, 'sql')}
+                              title="Export session to n8n_chat_histories SQL INSERT"
+                            >
+                              <Download size={15} />{' '}
+                              {isExportingSql ? 'SQL…' : 'SQL'}
+                            </button>{' '}
+                            <button
+                              type="button"
+                              className="secondary session-action"
+                              disabled={isExportingAny}
+                              onClick={() => exportSession(s, 'csv')}
+                              title="Export session to n8n_chat_histories CSV"
+                            >
+                              <Download size={15} />{' '}
+                              {isExportingCsv ? 'CSV…' : 'CSV'}
+                            </button>{' '}
+                            <button
+                              type="button"
+                              className="ghost danger session-action"
+                              onClick={() => deleteSession(s)}
+                              title="Delete session"
+                            >
+                              <Trash2 size={16} /> Delete
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                     {!filteredSessions.length && (
                       <tr>
                         <td colSpan="6" className="empty">
