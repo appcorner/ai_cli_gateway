@@ -249,6 +249,8 @@ function UsageWindow({ title, windowData }) {
 function App() {
   const [token, setToken] = useState(sessionStorage.getItem('gatewayToken') || '');
   const [draft, setDraft] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState('');
   const [activeTab, setActiveTab] = useState(tabFromHash);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
@@ -330,12 +332,27 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  const logout = useCallback((authMessage = '') => {
+    sessionStorage.removeItem('gatewayToken');
+    setToken('');
+    setOverview(null);
+    setUsageByProvider({});
+    setSessions([]);
+    setChatMessages([]);
+    setSessionId('');
+    setSaveSession(false);
+    setLastUsage(null);
+    setError('');
+    setLoginError(authMessage);
+  }, []);
+
   const request = useCallback(
-    async (path, options = {}) => {
+    async (path, options = {}, tokenOverride) => {
+      const authToken = tokenOverride ?? token;
       const response = await fetch(path, {
         ...options,
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${authToken}`,
           'Content-Type': 'application/json',
           ...(options.headers || {}),
         },
@@ -344,15 +361,20 @@ function App() {
         .json()
         .catch(() => ({ detail: response.statusText }));
       if (!response.ok) {
-        throw new Error(
+        const message =
           typeof body.detail === 'string'
             ? body.detail
-            : JSON.stringify(body.detail || body)
-        );
+            : JSON.stringify(body.detail || body);
+        const err = new Error(message);
+        err.status = response.status;
+        if (response.status === 401 && tokenOverride === undefined) {
+          logout(message || 'Invalid Gateway API Key');
+        }
+        throw err;
       }
       return body;
     },
-    [token]
+    [token, logout]
   );
 
   const refreshOverview = useCallback(async () => {
@@ -483,25 +505,26 @@ function App() {
     }
   }, [chatMessages, sending, historyLoading, activeTab]);
 
-  const login = () => {
+  const login = async () => {
     const trimmed = draft.trim();
-    if (!trimmed) return;
-    sessionStorage.setItem('gatewayToken', trimmed);
-    setToken(trimmed);
-    setDraft('');
-  };
-
-  const logout = () => {
-    sessionStorage.removeItem('gatewayToken');
-    setToken('');
-    setOverview(null);
-    setUsageByProvider({});
-    setSessions([]);
-    setChatMessages([]);
-    setSessionId('');
-    setSaveSession(false);
-    setLastUsage(null);
-    setError('');
+    if (!trimmed || loginLoading) return;
+    setLoginLoading(true);
+    setLoginError('');
+    try {
+      const data = await request('/admin/overview', {}, trimmed);
+      sessionStorage.setItem('gatewayToken', trimmed);
+      setOverview(data);
+      setToken(trimmed);
+      setDraft('');
+    } catch (e) {
+      setLoginError(
+        e.status === 401
+          ? 'Invalid Gateway API Key. Please check your key and try again.'
+          : e.message || 'Failed to verify Gateway API Key.'
+      );
+    } finally {
+      setLoginLoading(false);
+    }
   };
 
   const startSession = () => {
@@ -757,17 +780,37 @@ function App() {
             <Terminal size={28} /> AI CLI Gateway
           </div>
           <p>Personal Management Console</p>
+          {loginError && (
+            <div className="alert login-alert" role="alert">
+              <span>{loginError}</span>
+              <button type="button" onClick={() => setLoginError('')}>
+                Dismiss
+              </button>
+            </div>
+          )}
           <label htmlFor="gateway-token-input">Gateway API Key</label>
           <input
             id="gateway-token-input"
             type="password"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            disabled={loginLoading}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (loginError) setLoginError('');
+            }}
             onKeyDown={(e) => e.key === 'Enter' && login()}
             placeholder="Paste GATEWAY_API_KEY"
           />
-          <button disabled={!draft.trim()} onClick={login}>
-            <Lock size={16} /> Unlock Console
+          <button disabled={!draft.trim() || loginLoading} onClick={login}>
+            {loginLoading ? (
+              <>
+                <RefreshCw size={16} className="spin" /> Verifying…
+              </>
+            ) : (
+              <>
+                <Lock size={16} /> Unlock Console
+              </>
+            )}
           </button>
           <small>
             Key is held only in this browser tab session. Access from localhost
@@ -874,7 +917,7 @@ function App() {
           <button
             type="button"
             className="ghost"
-            onClick={logout}
+            onClick={() => logout()}
             title={sidebarCollapsed ? 'Lock Console' : undefined}
             aria-label="Lock Console"
           >
@@ -963,7 +1006,7 @@ function App() {
               <button
                 type="button"
                 className="secondary mobile-logout"
-                onClick={logout}
+                onClick={() => logout()}
                 title="Lock Console"
               >
                 <LogOut size={15} /> Lock

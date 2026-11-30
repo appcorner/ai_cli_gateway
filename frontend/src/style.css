@@ -496,6 +496,15 @@ footer {
   width: 100%;
 }
 
+.login-card .login-alert {
+  margin-bottom: 16px;
+}
+
+.login-card .login-alert button {
+  margin: 0;
+  width: auto;
+}
+
 .login-card small {
   color: #8b98a8;
   line-height: 1.6;
