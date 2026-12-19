@@ -16,7 +16,7 @@ if _WORKER_DIR not in sys.path:
     sys.path.insert(0, _WORKER_DIR)
 
 from providers import ExecutionRequest, build_registry  # noqa: E402
-from providers.base import append_trace_event, worker_trace_enabled  # noqa: E402
+from providers.base import append_trace_event, resolve_workspace_dir, worker_trace_enabled  # noqa: E402
 
 redis = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
 TIMEOUT = max(10, min(int(os.environ.get("JOB_TIMEOUT_SECONDS", "120")), 900))
@@ -245,7 +245,11 @@ def loop() -> None:
 
 if __name__ == "__main__":
     enabled = ", ".join(REGISTRY.keys())
-    print(f"AI CLI Gateway worker started, concurrency={CONCURRENCY}, providers=[{enabled}]", flush=True)
+    workspace = resolve_workspace_dir()
+    print(
+        f"AI CLI Gateway worker started, concurrency={CONCURRENCY}, providers=[{enabled}], workspace={workspace or 'temp'}",
+        flush=True,
+    )
     for name, provider in REGISTRY.items():
         provider.startup_init()
         threading.Thread(target=control_loop, args=(name,), daemon=True).start()

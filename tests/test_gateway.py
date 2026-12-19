@@ -31,6 +31,7 @@ worker = importlib.util.module_from_spec(worker_spec)
 worker_spec.loader.exec_module(worker)
 
 from providers import agy as agy_provider  # noqa: E402
+from providers import base as provider_base  # noqa: E402
 from providers import codex as codex_provider  # noqa: E402
 from providers import mcp_n8n_bridge, mcp_sync  # noqa: E402
 from providers import opencode as opencode_provider  # noqa: E402
@@ -776,6 +777,30 @@ class SharedWorkspaceAndAgentTests(unittest.TestCase):
             self.assertNotIn("OPENCODE_CONFIG_CONTENT", agent_kwargs["env"])
             self.assertEqual(agent_kwargs["env"]["N8N_WEBHOOK_TOKEN"], "secret-hook-token")
             self.assertEqual(agent_kwargs["env"]["GATEWAY_CLI_MODE"], "agent")
+
+    def test_ensure_workspace_layout_creates_dirs_and_preserves_existing_agents_md(self):
+        with tempfile.TemporaryDirectory() as shared_dir, patch.dict(
+            os.environ,
+            {"CLI_WORKSPACE_DIR": shared_dir},
+        ):
+            resolved = provider_base.resolve_workspace_dir()
+            self.assertEqual(resolved, shared_dir)
+            skills_dir = os.path.join(shared_dir, ".agents", "skills")
+            artifacts_dir = os.path.join(shared_dir, "artifacts")
+            agents_md = os.path.join(shared_dir, "AGENTS.md")
+            self.assertTrue(os.path.isdir(skills_dir))
+            self.assertTrue(os.path.isdir(artifacts_dir))
+            self.assertTrue(os.path.isfile(agents_md))
+            with open(agents_md, encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn(".agents/skills/<skill-name>/SKILL.md", content)
+
+            custom_text = "# Custom workspace instructions\n"
+            with open(agents_md, "w", encoding="utf-8") as f:
+                f.write(custom_text)
+            provider_base.ensure_workspace_layout(shared_dir)
+            with open(agents_md, encoding="utf-8") as f:
+                self.assertEqual(f.read(), custom_text)
 
 
 class McpSyncAndBridgeTests(unittest.TestCase):

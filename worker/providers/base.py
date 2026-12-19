@@ -95,12 +95,50 @@ CHAT_ONLY_BLOCKED_ENV = frozenset({
 })
 
 
+WORKSPACE_SKILLS_SUBDIR = os.path.join(".agents", "skills")
+WORKSPACE_ARTIFACTS_SUBDIR = "artifacts"
+
+_DEFAULT_WORKSPACE_AGENTS_MD = """# Shared CLI Workspace
+
+This workspace is shared across all enabled CLI providers (`codex`, `agy`, `opencode`).
+
+## Directory Conventions
+
+- **Skills:** `.agents/skills/<skill-name>/SKILL.md`
+  - When asked to create or update a reusable skill, create a folder under `.agents/skills/<skill-name>/` with a `SKILL.md` file starting with YAML frontmatter (`name` and `description`).
+  - Place any helper scripts or reference docs inside that skill folder (e.g. `scripts/`, `references/`).
+- **Generated Artifacts:** `artifacts/`
+  - Save generated files, media, rendered videos, or exports under `artifacts/` so they are easy to locate and persist across runs.
+"""
+
+
+def ensure_workspace_layout(workspace_dir: str) -> dict[str, str]:
+    """Ensure shared skills, artifacts, and starter AGENTS.md exist in workspace_dir."""
+    skills_dir = os.path.join(workspace_dir, WORKSPACE_SKILLS_SUBDIR)
+    artifacts_dir = os.path.join(workspace_dir, WORKSPACE_ARTIFACTS_SUBDIR)
+    agents_md = os.path.join(workspace_dir, "AGENTS.md")
+
+    os.makedirs(skills_dir, exist_ok=True)
+    os.makedirs(artifacts_dir, exist_ok=True)
+    if not os.path.exists(agents_md):
+        with open(agents_md, "w", encoding="utf-8") as f:
+            f.write(_DEFAULT_WORKSPACE_AGENTS_MD)
+
+    return {
+        "workspace": workspace_dir,
+        "skills_dir": skills_dir,
+        "artifacts_dir": artifacts_dir,
+        "agents_md": agents_md,
+    }
+
+
 def resolve_workspace_dir() -> str | None:
-    """Return configured shared workspace path, ensuring it exists if set."""
+    """Return configured shared workspace path, ensuring its layout exists if set."""
     raw = os.environ.get("CLI_WORKSPACE_DIR", "").strip()
     if not raw:
         return None
     os.makedirs(raw, exist_ok=True)
+    ensure_workspace_layout(raw)
     return raw
 
 

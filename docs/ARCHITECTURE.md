@@ -121,9 +121,17 @@ flowchart TB
 
 ทุก Provider Adapter ต้องปฏิบัติตามกติกาต่อไปนี้:
 1. **Environment Sanitization**: เรียกใช้ `BaseCLIProvider.sanitize_env(extra_blocked=...)` เสมอ เพื่อป้องกัน `GATEWAY_API_KEY`, `REDIS_URL`, และ API Key/Auth Home ของค่ายอื่นรั่วไหลเข้า subprocess
-2. **Disposable Working Directory**: รัน `execute_turn` ภายใต้ `tempfile.TemporaryDirectory(prefix=f"{self.name}-job-")`
+2. **Disposable Working Directory / Shared Workspace**: ใช้ `workspace_context()` ซึ่งจะใช้ `CLI_WORKSPACE_DIR` (`/work`) ร่วมกันเมื่อตั้งค่าไว้ หรือใช้ `tempfile.TemporaryDirectory` เมื่อไม่ได้ตั้งค่า
 3. **Non-Interactive & Sandbox**: ปิด interactive approval / เปิด sandbox หรือ read-only mode เป็นค่าเริ่มต้นเสมอ เพื่อไม่ให้ worker ค้างรอ input
 4. **Error Redaction**: ส่ง prompt ผ่าน `stdin` เสมอ และห้ามส่ง raw `stderr` กลับไปยัง API response
+
+### 5.1 โครงสร้าง Shared Workspace (`/work`) สำหรับ Skills และ Artifacts
+
+เมื่อตั้งค่า `CLI_WORKSPACE_DIR` (ค่าเริ่มต้นใน Compose คือ `/work` ซึ่งผูกกับ volume `cli_workspace`) Worker จะเตรียมโครงสร้างโฟลเดอร์ให้โดยอัตโนมัติผ่าน `ensure_workspace_layout()`:
+
+- `/work/.agents/skills/<skill-name>/SKILL.md` — โฟลเดอร์กลางสำหรับเก็บ custom skills (สั่งสร้างผ่านแชตใน `agent` mode ได้ และคงอยู่ข้ามการรีสตาร์ท container)
+- `/work/artifacts/` — โฟลเดอร์สำหรับเก็บไฟล์ผลลัพธ์ที่ CLI สร้างขึ้น เช่น วิดีโอ, รูปภาพ, หรือเอกสาร export (worker container มี `ffmpeg` ติดตั้งไว้ให้พร้อมตัดต่อ/render วิดีโอได้โดยตรง)
+- `/work/AGENTS.md` — ไฟล์คู่มือเริ่มต้นสำหรับทุก CLI ที่รันใน `/work` (สร้างให้อัตโนมัติเฉพาะตอนที่ยังไม่มีไฟล์ เพื่อไม่เขียนทับการแก้ไขของผู้ใช้)
 
 ---
 
