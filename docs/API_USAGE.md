@@ -132,3 +132,56 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8088/v1/jobs/$($job.id)" -Headers $head
 - **ถาม-ตอบทั่วไป / Automation ใน n8n ที่ไม่ต้องการจำบริบท**: ใช้ `mode: "chat"` และ **ไม่ต้องส่ง** `store_session` / `session_id` (เร็ว ปลอดภัย และไม่เปลืองพื้นที่เก็บ session)
 - **คุยต่อเนื่องหลายรอบ (Multi-turn)**: ส่ง `store_session: true` ในรอบแรก แล้วนำ `session_id` มาใช้ต่อในรอบถัดไป โดยระบุ `mode` ให้ตรงเดิมเสมอ
 - **งานที่ต้องการให้ CLI เรียก tools / skills / plugins ของตัวเอง**: ใช้ `mode: "agent"` (Normal)
+
+## 6. การส่งรูปภาพหรือวิดีโอ (Upload -> `file_ids`, รองรับเฉพาะ `agy`)
+
+ขั้นตอนมี 2 สเต็ป:
+
+1. **อัปโหลดไฟล์** ไปที่ `POST /v1/files` (แบบ `multipart/form-data`) เพื่อรับ `file_id`
+   - ชนิดไฟล์ที่รองรับ:
+     - รูปภาพ: `png`, `jpg`/`jpeg`, `webp`, `gif`
+     - วิดีโอ: `mp4`, `webm`, `mov`, `mkv`, `mpeg`/`mpg`, `avi`
+   - ขนาดไฟล์สูงสุดเริ่มต้น: `50 MB` (`UPLOAD_MAX_BYTES`)
+   - อายุไฟล์ชั่วคราวใน Redis: `3600` วินาที (`UPLOAD_TTL_SECONDS`)
+
+```bash
+curl -X POST http://localhost:8088/v1/files \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -F "file=@./sample.png"
+```
+
+ตัวอย่าง response:
+
+```json
+{
+  "id": "file_0123456789abcdef0123456789abcdef",
+  "object": "file",
+  "filename": "sample.png",
+  "content_type": "image/png",
+  "bytes": 12345,
+  "created_at": "2026-12-19T04:30:00+00:00"
+}
+```
+
+2. **ส่งข้อความพร้อม `file_ids`** ไปที่ `POST /v1/chat/completions` (หรือ `POST /v1/jobs`) โดยใช้ provider `agy`
+
+```bash
+curl -X POST http://localhost:8088/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "provider": "agy",
+    "model": "agy-default",
+    "file_ids": ["file_0123456789abcdef0123456789abcdef"],
+    "messages": [
+      { "role": "user", "content": "ช่วยอธิบายรายละเอียดในรูปหรือวิดีโอนี้หน่อย" }
+    ]
+  }'
+```
+
+หากต้องการลบไฟล์ที่อัปโหลดไปแล้วก่อนหมดอายุ สามารถเรียก `DELETE /v1/files/{file_id}` ได้
+
+```bash
+curl -X DELETE http://localhost:8088/v1/files/file_0123456789abcdef0123456789abcdef \
+  -H "Authorization: Bearer $GATEWAY_API_KEY"
+```

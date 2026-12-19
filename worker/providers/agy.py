@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -256,6 +257,12 @@ def _format_agy_diagnostics(diag: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _sanitize_attachment_filename(name: str | None) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return (cleaned or "file")[:120]
+
+
 def run_agy_turn(
     prompt: str,
     model: str | None,
@@ -268,6 +275,7 @@ def run_agy_turn(
     job_id: str | None = None,
     trace_events: list[dict[str, Any]] | None = None,
     diagnostics_out: dict[str, Any] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str | None, dict[str, Any]]:
     formatted_prompt = f"User request:\n{prompt}"
     if system_prompt:
@@ -275,52 +283,78 @@ def run_agy_turn(
     trace_enabled = worker_trace_enabled()
     cli_start = time.monotonic()
     with workspace_context("agy-job-", tempfile.TemporaryDirectory) as workdir:
-        command = [
-            "agy", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--print-timeout", f"{timeout}s",
-        ]
-        if mode == "chat":
-            command.extend(["--sandbox", "--disable-slash-commands"])
-        elif agent_network_enabled():
-            command.append("--dangerously-skip-permissions")
-        else:
-            command.append("--sandbox")
-        if model:
-            command.extend(["--model", model])
-        if session_id:
-            command.extend(["--conversation", session_id])
-        append_trace_event(
-            trace_events,
-            "cli_start",
-            provider="agy",
-            mode=mode,
-            model=model or "default",
-            persist=persist,
-            resume=bool(session_id),
-            workspace=workdir,
-            command=command,
-            prompt_chars=len(prompt),
-            system_prompt_chars=len(system_prompt or ""),
-        )
-        if trace_enabled:
-            print(
-                f"trace job={job_id or '-'} provider=agy stage=cli_start mode={mode} "
-                f"model={model or 'default'} persist={persist} resume={bool(session_id)} "
-                f"workspace={workdir} prompt_chars={len(prompt)} "
-                f"system_chars={len(system_prompt or '')} cmd={json.dumps(command)}",
-                flush=True,
+        staging_dir: str | None = None
+        try:
+            if attachments:
+                staging_dir = os.path.join(
+                    workdir,
+                    ".gateway_attachments",
+                    f"{job_id or uuid.uuid4().hex}",
+                )
+                os.makedirs(staging_dir, exist_ok=True)
+                lines = ["Attached files (inspect these files with read_file before answering):"]
+                for idx, item in enumerate(attachments, start=1):
+                    src_path = item.get("path")
+                    if not isinstance(src_path, str) or not os.path.isfile(src_path):
+                        raise RuntimeError(f"Attachment file not found: {item.get('filename') or item.get('id') or src_path}")
+                    safe_name = _sanitize_attachment_filename(item.get("filename") or os.path.basename(src_path))
+                    staged_path = os.path.join(staging_dir, f"{idx:02d}_{safe_name}")
+                    shutil.copy2(src_path, staged_path)
+                    mime = item.get("content_type") or "application/octet-stream"
+                    lines.append(f"- {staged_path} (filename: {safe_name}, content_type: {mime})")
+                formatted_prompt = "\n".join(lines) + "\n\n" + formatted_prompt
+
+            command = [
+                "agy", "--input-format", "stream-json", "--output-format", "stream-json",
+                "--print-timeout", f"{timeout}s",
+            ]
+            if mode == "chat":
+                command.extend(["--sandbox", "--disable-slash-commands"])
+            elif agent_network_enabled():
+                command.append("--dangerously-skip-permissions")
+            else:
+                command.append("--sandbox")
+            if model:
+                command.extend(["--model", model])
+            if session_id:
+                command.extend(["--conversation", session_id])
+            append_trace_event(
+                trace_events,
+                "cli_start",
+                provider="agy",
+                mode=mode,
+                model=model or "default",
+                persist=persist,
+                resume=bool(session_id),
+                workspace=workdir,
+                command=command,
+                prompt_chars=len(prompt),
+                system_prompt_chars=len(system_prompt or ""),
+                attachment_count=len(attachments or ()),
             )
-        input_event = json.dumps({"event": "user", "message": {"content": formatted_prompt}}) + "\n"
-        process = subprocess.run(
-            command,
-            input=input_event,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=timeout + 30,
-            check=False,
-            env=agy_environment(mode),
-        )
+            if trace_enabled:
+                print(
+                    f"trace job={job_id or '-'} provider=agy stage=cli_start mode={mode} "
+                    f"model={model or 'default'} persist={persist} resume={bool(session_id)} "
+                    f"workspace={workdir} prompt_chars={len(prompt)} "
+                    f"system_chars={len(system_prompt or '')} attachments={len(attachments or ())} "
+                    f"cmd={json.dumps(command)}",
+                    flush=True,
+                )
+            input_event = json.dumps({"event": "user", "message": {"content": formatted_prompt}}) + "\n"
+            process = subprocess.run(
+                command,
+                input=input_event,
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 30,
+                check=False,
+                env=agy_environment(mode),
+            )
+        finally:
+            if staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
     duration_ms = int((time.monotonic() - cli_start) * 1000)
     stdout_text = getattr(process, "stdout", "") or ""
     stderr_text = getattr(process, "stderr", "") or ""
@@ -744,6 +778,7 @@ class AgyProvider(BaseCLIProvider):
         supports_session_delete=True,
         supports_usage_quota=True,
         supports_model_discovery=True,
+        supports_attachments=True,
     )
 
     def startup_init(self) -> None:
@@ -786,14 +821,22 @@ class AgyProvider(BaseCLIProvider):
             job_id=req.job_id,
             trace_events=req.trace_events,
             diagnostics_out=diagnostics,
+            attachments=req.attachments or None,
         )
         if not answer:
             detail = _format_agy_diagnostics(diagnostics) if diagnostics else ""
             message = f"agy returned no answer ({detail})" if detail else "agy returned no answer"
             raise RuntimeError(message)
         if conversation_id and persist:
+            recorded_prompt = req.prompt
+            if req.attachments:
+                names = ", ".join(
+                    str(item.get("filename") or item.get("id") or "file")
+                    for item in req.attachments
+                )
+                recorded_prompt = f"[Attached: {names}]\n{req.prompt}"
             _SESSION_STORE.record_turn(
-                "agy", conversation_id, req.prompt, answer, req.model, req.mode
+                "agy", conversation_id, recorded_prompt, answer, req.model, req.mode
             )
         return ExecutionResult(text=answer, session_id=conversation_id, usage=usage)
 

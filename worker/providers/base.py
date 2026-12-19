@@ -7,7 +7,7 @@ import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -173,6 +173,7 @@ class ProviderCapabilities:
     supports_session_delete: bool = False
     supports_usage_quota: bool = False
     supports_model_discovery: bool = True
+    supports_attachments: bool = False
     session_list_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -185,6 +186,7 @@ class ProviderCapabilities:
             "supports_session_delete": self.supports_session_delete,
             "supports_usage_quota": self.supports_usage_quota,
             "supports_model_discovery": self.supports_model_discovery,
+            "supports_attachments": self.supports_attachments,
             "session_list_modes": list(self.session_list_modes),
         }
 
@@ -200,6 +202,7 @@ class ExecutionRequest:
     timeout_seconds: int = 120
     job_id: str | None = None
     trace_events: list[dict[str, Any]] | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

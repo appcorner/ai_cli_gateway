@@ -18,6 +18,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ArrowUpCircle,
+  Paperclip,
+  X,
+  Film,
 } from 'lucide-react';
 import './style.css';
 
@@ -40,6 +43,7 @@ const DEFAULT_PROVIDERS = [
       supports_session_delete: true,
       supports_usage_quota: true,
       supports_model_discovery: true,
+      supports_attachments: false,
     },
   },
   {
@@ -55,6 +59,7 @@ const DEFAULT_PROVIDERS = [
       supports_session_delete: true,
       supports_usage_quota: true,
       supports_model_discovery: true,
+      supports_attachments: true,
     },
   },
 ];
@@ -276,6 +281,8 @@ function App() {
   const [systemPrompt, setSystemPrompt] = useState('');
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
@@ -309,6 +316,7 @@ function App() {
   const [systemPromptName, setSystemPromptName] = useState('');
 
   const chatTranscriptRef = useRef(null);
+  const fileInputRef = useRef(null);
   const providersRef = useRef(providers);
   providersRef.current = providers;
 
@@ -349,6 +357,12 @@ function App() {
     setChatMessages([]);
     setSessionId('');
     setSaveSession(false);
+    setPendingAttachments((current) => {
+      current.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+      return [];
+    });
     setLastUsage(null);
     setError('');
     setLoginError(authMessage);
@@ -357,13 +371,17 @@ function App() {
   const request = useCallback(
     async (path, options = {}, tokenOverride) => {
       const authToken = tokenOverride ?? token;
+      const isFormData = options.body instanceof FormData;
+      const headers = {
+        Authorization: `Bearer ${authToken}`,
+        ...(options.headers || {}),
+      };
+      if (!isFormData && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
       const response = await fetch(path, {
         ...options,
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          'Content-Type': 'application/json',
-          ...(options.headers || {}),
-        },
+        headers,
       });
       const body = await response
         .json()
@@ -599,11 +617,31 @@ function App() {
     }
   };
 
+  const clearPendingAttachments = useCallback(() => {
+    setPendingAttachments((current) => {
+      current.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+      return [];
+    });
+  }, []);
+
+  const canAttach = Boolean(
+    currentCaps.supports_attachments || provider === 'agy'
+  );
+
+  useEffect(() => {
+    if (!canAttach && pendingAttachments.length > 0) {
+      clearPendingAttachments();
+    }
+  }, [canAttach, pendingAttachments.length, clearPendingAttachments]);
+
   const startSession = () => {
     setSessionId('');
     setSaveSession(true);
     setChatMessages([]);
     setPrompt('');
+    clearPendingAttachments();
     setLastUsage(null);
     setError('');
   };
@@ -613,6 +651,7 @@ function App() {
     setSaveSession(false);
     setChatMessages([]);
     setPrompt('');
+    clearPendingAttachments();
     setLastUsage(null);
     setError('');
   };
@@ -663,39 +702,111 @@ function App() {
     loadSystemPrompt('');
   };
 
+  const uploadSelectedFiles = async (fileList) => {
+    const files = Array.from(fileList || []);
+    if (!files.length || uploadingFiles) return;
+    setUploadingFiles(true);
+    setError('');
+    try {
+      const uploaded = [];
+      for (const file of files) {
+        const form = new FormData();
+        form.append('file', file);
+        const res = await request('/v1/files', {
+          method: 'POST',
+          body: form,
+        });
+        const previewUrl =
+          file.type && file.type.startsWith('image/')
+            ? URL.createObjectURL(file)
+            : null;
+        uploaded.push({
+          id: res.id,
+          filename: res.filename || file.name,
+          content_type: res.content_type || file.type || 'application/octet-stream',
+          bytes: res.bytes ?? file.size,
+          previewUrl,
+        });
+      }
+      setPendingAttachments((current) => [...current, ...uploaded]);
+    } catch (e) {
+      setError(e.message || 'Upload failed');
+    } finally {
+      setUploadingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const removePendingAttachment = async (fileId) => {
+    setPendingAttachments((current) => {
+      const target = current.find((item) => item.id === fileId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return current.filter((item) => item.id !== fileId);
+    });
+    try {
+      await request(`/v1/files/${fileId}`, { method: 'DELETE' });
+    } catch {
+      // Best-effort cleanup; expired/missing files can be ignored.
+    }
+  };
+
   const sendMessage = async () => {
-    const userMessage = prompt.trim();
-    if (!userMessage || sending) return;
+    const rawPrompt = prompt.trim();
+    const attachmentsToSend = [...pendingAttachments];
+    if ((!rawPrompt && attachmentsToSend.length === 0) || sending || uploadingFiles) {
+      return;
+    }
+    const userMessage = rawPrompt || 'Please inspect the attached file(s).';
 
     setSending(true);
     setLastUsage(null);
     setError('');
 
-    const updatedMessages = [...chatMessages, { role: 'user', content: userMessage }];
-    const displayMessages = sessionId
-      ? updatedMessages
-      : updatedMessages.slice(-10);
-    setChatMessages(displayMessages);
+    const apiHistory = [
+      ...chatMessages.map(({ role, content }) => ({ role, content })),
+      { role: 'user', content: userMessage },
+    ];
+    const displayMessages = [
+      ...chatMessages,
+      {
+        role: 'user',
+        content: userMessage,
+        attachments: attachmentsToSend.map(({ id, filename, content_type }) => ({
+          id,
+          filename,
+          content_type,
+        })),
+      },
+    ];
+    setChatMessages(sessionId ? displayMessages : displayMessages.slice(-10));
     setPrompt('');
+    setPendingAttachments([]);
 
     try {
+      const payload = {
+        provider,
+        model: selectedModel,
+        messages: sessionId
+          ? [{ role: 'user', content: userMessage }]
+          : apiHistory.slice(-10),
+        stream: false,
+        session_id: currentCaps.supports_sessions !== false && saveSession ? sessionId || null : null,
+        store_session: currentCaps.supports_sessions !== false && saveSession && !sessionId,
+        system_prompt: currentCaps.supports_system_prompt !== false ? systemPrompt.trim() || null : null,
+        gateway_options: {
+          mode: currentMode,
+          max_history_messages: 10,
+        },
+      };
+      if (attachmentsToSend.length > 0) {
+        payload.file_ids = attachmentsToSend.map((item) => item.id);
+      }
       const result = await request('/v1/chat/completions', {
         method: 'POST',
-        body: JSON.stringify({
-          provider,
-          model: selectedModel,
-          messages: sessionId
-            ? [{ role: 'user', content: userMessage }]
-            : updatedMessages.slice(-10),
-          stream: false,
-          session_id: currentCaps.supports_sessions !== false && saveSession ? sessionId || null : null,
-          store_session: currentCaps.supports_sessions !== false && saveSession && !sessionId,
-          system_prompt: currentCaps.supports_system_prompt !== false ? systemPrompt.trim() || null : null,
-          gateway_options: {
-            mode: currentMode,
-            max_history_messages: 10,
-          },
-        }),
+        body: JSON.stringify(payload),
+      });
+      attachmentsToSend.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       });
       const reply = result.choices?.[0]?.message?.content || '(empty)';
       setLastUsage(result.usage || null);
@@ -710,7 +821,8 @@ function App() {
       await Promise.all([refreshOverview(), refreshSessions()]);
     } catch (e) {
       setError(e.message);
-      setPrompt(userMessage);
+      setPrompt(rawPrompt);
+      setPendingAttachments(attachmentsToSend);
       setChatMessages((current) => current.slice(0, -1));
     } finally {
       setSending(false);
@@ -1530,6 +1642,16 @@ function App() {
                           : 'You'}
                       </small>
                       <div>{message.content}</div>
+                      {message.attachments?.length > 0 && (
+                        <div className="bubble-attachments">
+                          {message.attachments.map((att) => (
+                            <span key={att.id || att.filename} className="bubble-attachment-badge">
+                              {att.content_type?.startsWith('video/') ? '🎬' : '🖼'}{' '}
+                              {att.filename}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))
                 ) : (
@@ -1549,7 +1671,61 @@ function App() {
                 )}
               </div>
 
+              {pendingAttachments.length > 0 && (
+                <div className="chat-attachments-bar">
+                  {pendingAttachments.map((att) => (
+                    <div key={att.id} className="attachment-chip" title={att.filename}>
+                      {att.previewUrl ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.filename}
+                          className="attachment-thumb"
+                        />
+                      ) : (
+                        <Film size={16} />
+                      )}
+                      <span className="attachment-name">{att.filename}</span>
+                      <span className="attachment-size">
+                        {att.bytes >= 1024 * 1024
+                          ? `${(att.bytes / (1024 * 1024)).toFixed(1)} MB`
+                          : `${Math.max(1, Math.round(att.bytes / 1024))} KB`}
+                      </span>
+                      <button
+                        type="button"
+                        className="attachment-remove"
+                        onClick={() => removePendingAttachment(att.id)}
+                        aria-label={`Remove ${att.filename}`}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="chat-composer">
+                {canAttach && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept="image/*,video/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => uploadSelectedFiles(e.target.files)}
+                    />
+                    <button
+                      type="button"
+                      className="secondary attach-btn"
+                      disabled={sending || uploadingFiles}
+                      onClick={() => fileInputRef.current?.click()}
+                      title="Attach image or video (uploaded to /v1/files)"
+                      aria-label="Attach image or video"
+                    >
+                      <Paperclip size={17} />
+                    </button>
+                  </>
+                )}
                 <textarea
                   rows="2"
                   value={prompt}
@@ -1560,7 +1736,8 @@ function App() {
                       !e.shiftKey &&
                       !e.nativeEvent.isComposing &&
                       !sending &&
-                      prompt.trim()
+                      !uploadingFiles &&
+                      (prompt.trim() || pendingAttachments.length > 0)
                     ) {
                       e.preventDefault();
                       sendMessage();
@@ -1570,12 +1747,16 @@ function App() {
                 />
                 <button
                   type="button"
-                  disabled={sending || !prompt.trim()}
+                  disabled={
+                    sending ||
+                    uploadingFiles ||
+                    (!prompt.trim() && pendingAttachments.length === 0)
+                  }
                   onClick={sendMessage}
                   aria-label="Send message"
                 >
                   <Send size={17} />
-                  {sending ? 'Thinking' : 'Send'}
+                  {uploadingFiles ? 'Uploading' : sending ? 'Thinking' : 'Send'}
                 </button>
               </div>
 

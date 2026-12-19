@@ -52,7 +52,7 @@ def execute(job_id: str) -> None:
     with redis.pipeline(transaction=True) as pipe:
         pipe.hgetall(key)
         pipe.hset(key, "status", "running")
-        pipe.hdel(key, "prompt", "system_prompt")
+        pipe.hdel(key, "prompt", "system_prompt", "attachments")
         job, _, _ = pipe.execute()
     if not job or job.get("status") != "queued" or not job.get("prompt"):
         return
@@ -65,6 +65,15 @@ def execute(job_id: str) -> None:
     model_name = job.get("model") or None
     prompt_text = job["prompt"]
     system_prompt_text = job.get("system_prompt") or None
+    attachments: list[dict[str, Any]] = []
+    raw_attachments = job.get("attachments")
+    if raw_attachments:
+        try:
+            parsed_attachments = json.loads(raw_attachments)
+            if isinstance(parsed_attachments, list):
+                attachments = [item for item in parsed_attachments if isinstance(item, dict)]
+        except (TypeError, json.JSONDecodeError):
+            attachments = []
     usage = None
     result = None
     error = None
@@ -104,6 +113,7 @@ def execute(job_id: str) -> None:
             timeout_seconds=TIMEOUT,
             job_id=job_id,
             trace_events=trace_events,
+            attachments=attachments,
         )
         try:
             outcome = provider.execute_turn(req)

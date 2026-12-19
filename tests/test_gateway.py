@@ -1191,5 +1191,262 @@ class CliVersionAndUpdateTests(unittest.TestCase):
             self.assertTrue(body["updated"])
 
 
+class FileUploadAndAgyAttachmentTests(unittest.TestCase):
+    def test_upload_image_video_validation_and_delete(self):
+        from unittest import mock
+
+        store = {}
+        fake_redis = mock.Mock()
+        fake_redis.set.side_effect = lambda key, val, ex=None: store.__setitem__(key, val)
+        fake_redis.get.side_effect = lambda key: store.get(key)
+        fake_redis.delete.side_effect = lambda key: 1 if store.pop(key, None) is not None else 0
+        fake_redis.hgetall.return_value = {}
+
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(api, "API_KEY", "test-key"),
+            mock.patch.object(api, "UPLOAD_DIR", upload_dir),
+            mock.patch.object(api, "UPLOAD_MAX_BYTES", 1024),
+            mock.patch.object(common_module, "redis_client", fake_redis),
+        ):
+            client = TestClient(api.app)
+
+            # Upload PNG image
+            resp_img = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("photo.png", b"\x89PNG\r\n\x1a\n1234", "image/png")},
+            )
+            self.assertEqual(resp_img.status_code, 201)
+            img = resp_img.json()
+            self.assertTrue(img["id"].startswith("file_"))
+            self.assertEqual(img["content_type"], "image/png")
+            self.assertEqual(img["bytes"], 12)
+            self.assertTrue(os.path.isfile(os.path.join(upload_dir, f"{img['id']}.png")))
+
+            # Upload MP4 video
+            resp_vid = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+            )
+            self.assertEqual(resp_vid.status_code, 201)
+            vid = resp_vid.json()
+            self.assertEqual(vid["content_type"], "video/mp4")
+
+            # Reject unsupported file type
+            resp_bad = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("notes.txt", b"hello", "text/plain")},
+            )
+            self.assertEqual(resp_bad.status_code, 400)
+
+            # Reject oversized file
+            resp_big = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("huge.png", b"x" * 2048, "image/png")},
+            )
+            self.assertEqual(resp_big.status_code, 413)
+
+            # Delete uploaded image
+            resp_del = client.delete(
+                f"/v1/files/{img['id']}",
+                headers={"Authorization": "Bearer test-key"},
+            )
+            self.assertEqual(resp_del.status_code, 200)
+            self.assertTrue(resp_del.json()["deleted"])
+            self.assertFalse(os.path.isfile(os.path.join(upload_dir, f"{img['id']}.png")))
+
+            # Deleting missing file returns 404
+            resp_del_missing = client.delete(
+                f"/v1/files/{img['id']}",
+                headers={"Authorization": "Bearer test-key"},
+            )
+            self.assertEqual(resp_del_missing.status_code, 404)
+
+    def test_chat_completions_file_ids_routing_and_validation(self):
+        from unittest import mock
+
+        store = {}
+        fake_redis = mock.Mock()
+        fake_redis.set.side_effect = lambda key, val, ex=None: store.__setitem__(key, val)
+        fake_redis.get.side_effect = lambda key: store.get(key)
+        fake_redis.delete.side_effect = lambda key: 1 if store.pop(key, None) is not None else 0
+        fake_redis.hgetall.return_value = {}
+
+        enqueued = []
+
+        def fake_enqueue(prompt, model, session_id=None, store_session=False,
+                         system_prompt=None, mode="chat", provider="codex", attachments=None):
+            enqueued.append({
+                "prompt": prompt,
+                "model": model,
+                "provider": provider,
+                "attachments": attachments,
+            })
+            return "job-att-1"
+
+        def fake_fetch(_job_id):
+            return {"id": "job-att-1", "status": "completed", "result": "saw your image"}
+
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(api, "API_KEY", "test-key"),
+            mock.patch.object(api, "UPLOAD_DIR", upload_dir),
+            mock.patch.object(common_module, "redis_client", fake_redis),
+            mock.patch.object(api, "enqueue", side_effect=fake_enqueue),
+            mock.patch.object(api, "fetch", side_effect=fake_fetch),
+        ):
+            client = TestClient(api.app)
+            up = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("diagram.png", b"png-data", "image/png")},
+            )
+            self.assertEqual(up.status_code, 201)
+            fid = up.json()["id"]
+
+            # Valid agy request with file_ids
+            ok = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "agy",
+                    "model": "agy-default",
+                    "file_ids": [fid],
+                    "messages": [{"role": "user", "content": "describe this"}],
+                },
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.json()["choices"][0]["message"]["content"], "saw your image")
+            self.assertEqual(len(enqueued[0]["attachments"]), 1)
+            self.assertEqual(enqueued[0]["attachments"][0]["id"], fid)
+
+            # Missing/expired file_id rejected
+            missing = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "agy",
+                    "model": "agy-default",
+                    "file_ids": ["file_" + "0" * 32],
+                    "messages": [{"role": "user", "content": "describe"}],
+                },
+            )
+            self.assertEqual(missing.status_code, 400)
+
+            # Non-agy provider rejected
+            wrong_provider = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "openai",
+                    "model": "openai-default",
+                    "file_ids": [fid],
+                    "messages": [{"role": "user", "content": "describe"}],
+                },
+            )
+            self.assertEqual(wrong_provider.status_code, 400)
+
+    def test_worker_and_agy_stage_and_cleanup_attachments(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as work_dir:
+            img_path = os.path.join(src_dir, "file_abc.png")
+            with open(img_path, "wb") as f:
+                f.write(b"fake-png-bytes")
+            attachments = [{
+                "id": "file_" + "a" * 32,
+                "filename": "cat photo.png",
+                "content_type": "image/png",
+                "bytes": 14,
+                "path": img_path,
+            }]
+
+            captured = {}
+
+            def fake_run(cmd, input=None, cwd=None, **_kwargs):
+                event = json.loads(input.strip())
+                captured["content"] = event["message"]["content"]
+                captured["cwd"] = cwd
+                staging_root = os.path.join(cwd, ".gateway_attachments", "job-123")
+                captured["staged_exists_during_run"] = os.path.isdir(staging_root)
+                captured["staged_files"] = os.listdir(staging_root) if os.path.isdir(staging_root) else []
+                out = json.dumps({
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "looks like a cat",
+                        "conversation_id": "conv-att-1",
+                    },
+                })
+                return types.SimpleNamespace(returncode=0, stdout=out + "\n", stderr="")
+
+            with mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False):
+                with mock.patch("providers.agy.subprocess.run", side_effect=fake_run):
+                    answer, conv_id, _usage = agy_provider.run_agy_turn(
+                        "what is in this image?",
+                        None,
+                        persist=True,
+                        mode="chat",
+                        job_id="job-123",
+                        attachments=attachments,
+                    )
+            self.assertEqual(answer, "looks like a cat")
+            self.assertEqual(conv_id, "conv-att-1")
+            self.assertTrue(captured["staged_exists_during_run"])
+            self.assertEqual(captured["staged_files"], ["01_cat_photo.png"])
+            self.assertIn("read_file", captured["content"])
+            self.assertIn("01_cat_photo.png", captured["content"])
+            self.assertFalse(os.path.exists(os.path.join(work_dir, ".gateway_attachments", "job-123")))
+
+            # Verify cleanup happens even when subprocess raises
+            with mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False):
+                with mock.patch("providers.agy.subprocess.run", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        agy_provider.run_agy_turn(
+                            "fail case",
+                            None,
+                            mode="chat",
+                            job_id="job-fail",
+                            attachments=attachments,
+                        )
+            self.assertFalse(os.path.exists(os.path.join(work_dir, ".gateway_attachments", "job-fail")))
+
+            # Verify worker.main.execute parses and clears attachments from Redis
+            fake_redis = _InMemoryRedis()
+            fake_redis.hashes["gateway:job:job-w1"] = {
+                "id": "job-w1",
+                "status": "queued",
+                "provider": "agy",
+                "prompt": "check media",
+                "system_prompt": "",
+                "attachments": json.dumps(attachments),
+                "mode": "chat",
+                "model": "",
+                "session_id": "",
+                "store_session": "0",
+            }
+            seen_reqs = []
+
+            class _FakeProvider:
+                def execute_turn(self, req):
+                    seen_reqs.append(req)
+                    return provider_base.ExecutionResult(text="done", session_id="conv-w1")
+
+            with (
+                mock.patch.object(worker, "redis", fake_redis),
+                mock.patch.object(worker, "REGISTRY", {"agy": _FakeProvider()}),
+            ):
+                worker.execute("job-w1")
+
+            self.assertEqual(len(seen_reqs), 1)
+            self.assertEqual(seen_reqs[0].attachments, attachments)
+            self.assertNotIn("attachments", fake_redis.hashes["gateway:job:job-w1"])
+            self.assertEqual(fake_redis.hashes["gateway:job:job-w1"]["status"], "completed")
+
+
 if __name__ == "__main__":
     unittest.main()

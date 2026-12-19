@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -8,9 +10,42 @@ from redis import Redis
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 JOB_TTL_SECONDS = max(60, int(os.environ.get("JOB_TTL_SECONDS", "3600")))
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", os.path.join(tempfile.gettempdir(), "gateway_uploads"))
+UPLOAD_MAX_BYTES = max(1, int(os.environ.get("UPLOAD_MAX_BYTES", str(50 * 1024 * 1024))))
+UPLOAD_TTL_SECONDS = max(60, int(os.environ.get("UPLOAD_TTL_SECONDS", "3600")))
 redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
 
 PROVIDERS_REGISTRY_KEY = "gateway:providers:registry"
+
+ALLOWED_MEDIA_MIME_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/mpeg": ".mpeg",
+    "video/x-msvideo": ".avi",
+}
+
+ALLOWED_MEDIA_EXTENSIONS = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".avi": "video/x-msvideo",
+}
+
+FILE_ID_PATTERN = re.compile(r"^file_[0-9a-f]{32}$")
 
 # Fallback descriptors used before a worker registers itself (or in unit tests).
 DEFAULT_PROVIDER_DESCRIPTORS = {
@@ -26,6 +61,7 @@ DEFAULT_PROVIDER_DESCRIPTORS = {
             "supports_session_delete": True,
             "supports_usage_quota": True,
             "supports_model_discovery": True,
+            "supports_attachments": False,
             "session_list_modes": ["agent", "chat"],
         },
     },
@@ -41,6 +77,7 @@ DEFAULT_PROVIDER_DESCRIPTORS = {
             "supports_session_delete": True,
             "supports_usage_quota": True,
             "supports_model_discovery": True,
+            "supports_attachments": True,
             "session_list_modes": [],
         },
     },
@@ -69,9 +106,52 @@ def get_registered_providers() -> dict[str, dict]:
     return {k: dict(v) for k, v in DEFAULT_PROVIDER_DESCRIPTORS.items()}
 
 
+def sanitize_filename(name: str | None) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    if not base:
+        return "upload"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    if not cleaned:
+        return "upload"
+    return cleaned[:120]
+
+
+def save_upload_record(file_id: str, metadata: dict) -> None:
+    redis_client.set(
+        f"gateway:file:{file_id}",
+        json.dumps(metadata, ensure_ascii=False),
+        ex=UPLOAD_TTL_SECONDS,
+    )
+
+
+def get_upload_record(file_id: str) -> dict | None:
+    raw = redis_client.get(f"gateway:file:{file_id}")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
+def delete_upload_record(file_id: str) -> bool:
+    record = get_upload_record(file_id)
+    deleted = bool(redis_client.delete(f"gateway:file:{file_id}"))
+    if record and isinstance(record.get("path"), str):
+        try:
+            os.remove(record["path"])
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+    return deleted or (record is not None)
+
+
 def enqueue(prompt: str, model: str | None, session_id: str | None = None,
             store_session: bool = False, system_prompt: str | None = None,
-            mode: str = "chat", provider: str = "codex"):
+            mode: str = "chat", provider: str = "codex",
+            attachments: list[dict] | None = None):
     job_id = str(uuid.uuid4())
     now = utcnow()
     job = {"id": job_id, "status": "queued", "prompt": prompt, "model": model or "",
@@ -80,6 +160,8 @@ def enqueue(prompt: str, model: str | None, session_id: str | None = None,
            "mode": mode,
            "provider": provider,
            "created_at": now, "finished_at": "", "result": "", "error": "", "duration_ms": ""}
+    if attachments:
+        job["attachments"] = json.dumps(attachments, ensure_ascii=False)
     with redis_client.pipeline(transaction=True) as pipe:
         pipe.hset(f"gateway:job:{job_id}", mapping=job)
         pipe.expire(f"gateway:job:{job_id}", JOB_TTL_SECONDS)

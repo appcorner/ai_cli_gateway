@@ -10,7 +10,7 @@ COPY requirements.txt .
 RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY providers ./providers
-RUN mkdir -p /work/.agents/skills /work/artifacts /home/node/.codex /home/node/.gemini /home/node/.local/share/opencode /home/node/.config/opencode /home/node/.config/gcloud /home/node/.cache/opencode && chown -R node:node /work /home/node /app
+RUN mkdir -p /uploads /work/.agents/skills /work/artifacts /home/node/.codex /home/node/.gemini /home/node/.local/share/opencode /home/node/.config/opencode /home/node/.config/gcloud /home/node/.cache/opencode && chmod 1777 /uploads && chown -R node:node /work /home/node /app
 USER node
 ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /work

@@ -6,19 +6,29 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, Header, HTTPException
+from fastapi import FastAPI, Depends, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from typing import Any, Literal
 from .common import (
+    ALLOWED_MEDIA_EXTENSIONS,
+    ALLOWED_MEDIA_MIME_TYPES,
+    FILE_ID_PATTERN,
     JOB_TTL_SECONDS,
+    UPLOAD_DIR,
+    UPLOAD_MAX_BYTES,
     control_request,
+    delete_upload_record,
     enqueue,
     fetch as _fetch,
     get_model_catalog,
     get_registered_providers,
+    get_upload_record,
     public_job,
     redis_client,
+    sanitize_filename,
+    save_upload_record,
     session_control,
+    utcnow,
 )
 from .tool_calling import (
     build_client_tools_instruction,
@@ -100,6 +110,7 @@ class ChatRequest(BaseModel):
     gateway_options: GatewayOptions | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    file_ids: list[str] | None = Field(default=None, max_length=10)
 
 class JobRequest(BaseModel):
     provider: str | None = None
@@ -109,6 +120,7 @@ class JobRequest(BaseModel):
     store_session: bool = False
     system_prompt: str | None = Field(default=None, max_length=20000)
     gateway_options: GatewayOptions | None = None
+    file_ids: list[str] | None = Field(default=None, max_length=10)
 
 def _configured_default_model(provider: str) -> str | None:
     if provider == "codex":
@@ -227,12 +239,123 @@ def models(provider: str | None = None):
                     for item in catalog)
     return {"object": "list", "data": data}
 
+def _resolve_media_type(filename: str, content_type: str | None) -> tuple[str, str]:
+    normalized_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    ext = os.path.splitext(filename)[1].lower()
+    if normalized_ct in ALLOWED_MEDIA_MIME_TYPES:
+        return normalized_ct, ext if ext in ALLOWED_MEDIA_EXTENSIONS else ALLOWED_MEDIA_MIME_TYPES[normalized_ct]
+    if ext in ALLOWED_MEDIA_EXTENSIONS:
+        return ALLOWED_MEDIA_EXTENSIONS[ext], ext
+    raise HTTPException(
+        400,
+        "Unsupported file type. Allowed types are images (png, jpg, webp, gif) and videos (mp4, webm, mov, mkv, mpeg, avi).",
+    )
+
+
+def _resolve_attachments(file_ids: list[str] | None, provider: str) -> list[dict[str, Any]]:
+    if not file_ids:
+        return []
+    if provider != "agy":
+        raise HTTPException(400, "File attachments are currently supported only for the agy provider")
+    seen: set[str] = set()
+    resolved: list[dict[str, Any]] = []
+    for raw_id in file_ids:
+        fid = (raw_id or "").strip()
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        if not FILE_ID_PATTERN.match(fid):
+            raise HTTPException(400, f"Invalid or expired file_id: {fid}")
+        record = get_upload_record(fid)
+        if not record or not isinstance(record.get("path"), str) or not os.path.isfile(record["path"]):
+            raise HTTPException(400, f"Invalid or expired file_id: {fid}")
+        resolved.append({
+            "id": record["id"],
+            "filename": record.get("filename") or os.path.basename(record["path"]),
+            "content_type": record.get("content_type") or "application/octet-stream",
+            "bytes": int(record.get("bytes") or 0),
+            "path": record["path"],
+        })
+    return resolved
+
+
+@app.post("/v1/files", dependencies=[Depends(auth)], status_code=201)
+async def upload_file(file: UploadFile = File(...)):
+    safe_name = sanitize_filename(file.filename)
+    resolved_mime, ext = _resolve_media_type(safe_name, file.content_type)
+    file_id = f"file_{uuid.uuid4().hex}"
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dest_path = os.path.join(UPLOAD_DIR, f"{file_id}{ext}")
+    total_bytes = 0
+    chunk_size = 1024 * 1024
+    try:
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > UPLOAD_MAX_BYTES:
+                    raise HTTPException(413, f"File exceeds maximum size of {UPLOAD_MAX_BYTES} bytes")
+                out.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(400, "Uploaded file is empty")
+        try:
+            os.chmod(dest_path, 0o644)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.remove(dest_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        await file.close()
+
+    created_at = utcnow()
+    record = {
+        "id": file_id,
+        "filename": safe_name,
+        "content_type": resolved_mime,
+        "bytes": total_bytes,
+        "path": dest_path,
+        "created_at": created_at,
+    }
+    await asyncio.to_thread(save_upload_record, file_id, record)
+    return {
+        "id": file_id,
+        "object": "file",
+        "filename": safe_name,
+        "content_type": resolved_mime,
+        "bytes": total_bytes,
+        "created_at": created_at,
+    }
+
+
+@app.delete("/v1/files/{file_id}", dependencies=[Depends(auth)])
+async def delete_file(file_id: str):
+    if not FILE_ID_PATTERN.match(file_id):
+        raise HTTPException(404, "File not found")
+    deleted = await asyncio.to_thread(delete_upload_record, file_id)
+    if not deleted:
+        raise HTTPException(404, "File not found")
+    return {"id": file_id, "deleted": True}
+
+
 @app.post("/v1/jobs", dependencies=[Depends(auth)], status_code=202)
 def submit(req: JobRequest):
     provider, model = resolve_model_request(req.model, req.provider)
     mode = req.gateway_options.mode if req.gateway_options else _default_mode_for(provider, req.session_id)
-    return {"id": enqueue(req.prompt, model, req.session_id,
-                           req.store_session, req.system_prompt, mode, provider), "status": "queued"}
+    attachments = _resolve_attachments(req.file_ids, provider)
+    if attachments:
+        job_id = enqueue(req.prompt, model, req.session_id,
+                         req.store_session, req.system_prompt, mode, provider,
+                         attachments=attachments)
+    else:
+        job_id = enqueue(req.prompt, model, req.session_id,
+                         req.store_session, req.system_prompt, mode, provider)
+    return {"id": job_id, "status": "queued"}
 
 @app.get("/v1/jobs/{job_id}", dependencies=[Depends(auth)])
 def job_status(job_id: str):
@@ -276,8 +399,14 @@ async def chat(req: ChatRequest):
     )
     if len(prompt) > 60000:
         raise HTTPException(413, "Conversation too long")
-    job_id = await asyncio.to_thread(enqueue, prompt, model, req.session_id,
-                                     req.store_session, system_prompt, mode, provider)
+    attachments = await asyncio.to_thread(_resolve_attachments, req.file_ids, provider)
+    if attachments:
+        job_id = await asyncio.to_thread(enqueue, prompt, model, req.session_id,
+                                         req.store_session, system_prompt, mode, provider,
+                                         attachments=attachments)
+    else:
+        job_id = await asyncio.to_thread(enqueue, prompt, model, req.session_id,
+                                         req.store_session, system_prompt, mode, provider)
     allowed_tool_names = {tool["name"] for tool in normalized_tools} if client_tools_active else set()
     deadline = time.monotonic() + WAIT_SECONDS
     while time.monotonic() < deadline:

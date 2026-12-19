@@ -22,6 +22,11 @@ services:
       JOB_TTL_SECONDS: ${JOB_TTL_SECONDS:-3600}
       LOG_REQUEST_BODIES: ${LOG_REQUEST_BODIES:-false}
       DEFAULT_TOOL_EXECUTION: ${DEFAULT_TOOL_EXECUTION:-auto}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/uploads}
+      UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-52428800}
+      UPLOAD_TTL_SECONDS: ${UPLOAD_TTL_SECONDS:-3600}
+    volumes:
+      - gateway_uploads:/uploads
     depends_on:
       redis: {condition: service_healthy}
     networks: [gateway-internal, gateway-public]
@@ -39,6 +44,7 @@ services:
       OPENCODE_MODEL_FILTER: ${OPENCODE_MODEL_FILTER:-}
       WORKER_TRACE: ${WORKER_TRACE:-false}
       CLI_WORKSPACE_DIR: ${CLI_WORKSPACE_DIR:-/work}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/uploads}
       AGENT_ALLOW_NETWORK: ${AGENT_ALLOW_NETWORK:-true}
       AGY_TOOL_PERMISSION: ${AGY_TOOL_PERMISSION:-proceed-in-sandbox}
       CODEX_AGENT_SANDBOX: ${CODEX_AGENT_SANDBOX:-workspace-write}
@@ -52,6 +58,7 @@ services:
       N8N_WEBHOOK_TOOLS_JSON: ${N8N_WEBHOOK_TOOLS_JSON:-}
     volumes:
       - cli_workspace:/work
+      - gateway_uploads:/uploads
       - codex_auth:/home/node/.codex
       - agy_auth:/home/node/.gemini
       - opencode_auth:/home/node/.local/share/opencode
@@ -78,6 +85,8 @@ networks:
 volumes:
   cli_workspace:
     name: ai-cli-gateway_cli_workspace
+  gateway_uploads:
+    name: ai-cli-gateway_uploads
   codex_auth:
     name: codex-gateway_codex_auth
   agy_auth:
