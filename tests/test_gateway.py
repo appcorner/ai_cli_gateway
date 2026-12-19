@@ -1066,5 +1066,103 @@ class ClientToolCallingTests(unittest.TestCase):
             self.assertEqual(resp4.json()["choices"][0]["finish_reason"], "stop")
 
 
+class CliVersionAndUpdateTests(unittest.TestCase):
+    def test_extract_and_compare_versions(self):
+        from providers.base import extract_version_string, is_newer_version
+
+        self.assertEqual(extract_version_string("codex-cli 0.25.1\n"), "0.25.1")
+        self.assertEqual(extract_version_string("v1.2.3-beta.1"), "1.2.3-beta.1")
+        self.assertIsNone(extract_version_string("   \n"))
+        self.assertTrue(is_newer_version("0.25.1", "0.26.0"))
+        self.assertFalse(is_newer_version("0.26.0", "0.26.0"))
+        self.assertFalse(is_newer_version("1.0.0", "0.9.9"))
+
+    def test_npm_version_info_and_update(self):
+        from unittest import mock
+        from providers.base import npm_cli_version_info, run_npm_cli_update
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd == ["codex", "--version"]:
+                ver = "0.26.0" if any("install" in c for c in calls) else "0.25.1"
+                return types.SimpleNamespace(returncode=0, stdout=f"codex {ver}\n", stderr="")
+            if cmd == ["npm", "view", "@openai/codex", "version"]:
+                return types.SimpleNamespace(returncode=0, stdout="0.26.0\n", stderr="")
+            if cmd[:3] == ["npm", "install", "-g"]:
+                return types.SimpleNamespace(returncode=0, stdout="changed 1 package\n", stderr="")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with mock.patch("providers.base.subprocess.run", side_effect=fake_run):
+            info = npm_cli_version_info("codex", "Codex CLI", "codex", "@openai/codex")
+            self.assertEqual(info["current_version"], "0.25.1")
+            self.assertEqual(info["latest_version"], "0.26.0")
+            self.assertTrue(info["update_available"])
+
+            updated = run_npm_cli_update("codex", "Codex CLI", "codex", "@openai/codex")
+            self.assertEqual(updated["previous_version"], "0.25.1")
+            self.assertEqual(updated["current_version"], "0.26.0")
+            self.assertFalse(updated["update_available"])
+            self.assertTrue(updated["updated"])
+
+    def test_admin_cli_versions_and_update_routes(self):
+        from unittest import mock
+        fake_redis = mock.Mock()
+        fake_redis.get.return_value = None
+        fake_redis.set.return_value = True
+        fake_registered = {
+            "codex": {"name": "codex", "display_name": "Codex CLI", "capabilities": {}},
+            "agy": {"name": "agy", "display_name": "Antigravity CLI (agy)", "capabilities": {}},
+        }
+
+        def fake_control(provider, operation, **_kwargs):
+            if operation == "version":
+                return {
+                    "provider": provider,
+                    "display_name": fake_registered[provider]["display_name"],
+                    "current_version": "1.0.0",
+                    "latest_version": "1.1.0",
+                    "update_available": True,
+                    "can_update": True,
+                }
+            if operation == "update":
+                return {
+                    "provider": provider,
+                    "display_name": fake_registered[provider]["display_name"],
+                    "previous_version": "1.0.0",
+                    "current_version": "1.1.0",
+                    "latest_version": "1.1.0",
+                    "update_available": False,
+                    "can_update": True,
+                    "updated": True,
+                }
+            raise AssertionError(f"Unexpected op: {operation}")
+
+        with (
+            mock.patch.object(api, "API_KEY", "test-key"),
+            mock.patch.object(api, "redis_client", fake_redis),
+            mock.patch.object(api, "get_registered_providers", return_value=fake_registered),
+            mock.patch.object(api, "control_request", side_effect=fake_control),
+        ):
+            client = TestClient(api.app)
+            resp = client.get("/admin/cli-versions", headers={"Authorization": "Bearer test-key"})
+            self.assertEqual(resp.status_code, 200)
+            versions = resp.json()["versions"]
+            self.assertEqual([v["provider"] for v in versions], ["openai", "agy"])
+            self.assertEqual(versions[0]["current_version"], "1.0.0")
+            self.assertTrue(versions[0]["update_available"])
+
+            upd = client.post(
+                "/admin/cli-versions/openai/update",
+                headers={"Authorization": "Bearer test-key"},
+            )
+            self.assertEqual(upd.status_code, 200)
+            body = upd.json()
+            self.assertEqual(body["provider"], "openai")
+            self.assertEqual(body["current_version"], "1.1.0")
+            self.assertTrue(body["updated"])
+
+
 if __name__ == "__main__":
     unittest.main()

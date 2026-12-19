@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from typing import Any, Literal
 from .common import (
     JOB_TTL_SECONDS,
+    control_request,
     enqueue,
     fetch as _fetch,
     get_model_catalog,
@@ -359,6 +360,71 @@ def usage(provider: str = "openai"):
     finally:
         redis_client.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
                           1, lock_key, lock_value)
+
+@app.get("/admin/cli-versions", dependencies=[Depends(auth)])
+def admin_cli_versions(refresh: bool = False):
+    registered = get_registered_providers()
+    versions = []
+    for name, descriptor in registered.items():
+        cache_key = f"gateway:provider:{name}:version"
+        info = None
+        if not refresh:
+            cached = redis_client.get(cache_key)
+            if cached:
+                try:
+                    info = json.loads(cached)
+                except (TypeError, json.JSONDecodeError):
+                    info = None
+        if info is None:
+            try:
+                info = control_request(name, "version", timeout_seconds=45)
+                if isinstance(info, dict):
+                    redis_client.setex(cache_key, 300, json.dumps(info))
+            except Exception as exc:
+                info = {
+                    "provider": name,
+                    "display_name": descriptor.get("display_name") or name,
+                    "current_version": None,
+                    "latest_version": None,
+                    "update_available": False,
+                    "can_update": True,
+                    "error": f"Could not check version: {type(exc).__name__}",
+                }
+        item = dict(info) if isinstance(info, dict) else {"provider": name, "error": "Invalid version response"}
+        item["provider"] = _public_provider_id(item.get("provider") or name)
+        item.setdefault("display_name", descriptor.get("display_name") or name)
+        versions.append(item)
+    return {"versions": versions}
+
+
+@app.post("/admin/cli-versions/{provider}/update", dependencies=[Depends(auth)])
+def admin_update_cli(provider: str):
+    internal_provider = validate_provider(provider)
+    lock_key = f"gateway:provider:{internal_provider}:update:lock"
+    lock_value = str(uuid.uuid4())
+    if not redis_client.set(lock_key, lock_value, nx=True, ex=300):
+        raise HTTPException(409, f"An update for {provider} is already in progress")
+    try:
+        result = control_request(internal_provider, "update", timeout_seconds=210)
+        redis_client.delete(
+            f"gateway:provider:{internal_provider}:version",
+            f"gateway:provider:{internal_provider}:models",
+        )
+        item = dict(result) if isinstance(result, dict) else {"provider": internal_provider, "updated": True}
+        item["provider"] = _public_provider_id(item.get("provider") or internal_provider)
+        return item
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, f"Could not update {provider} CLI: {exc}") from exc
+    finally:
+        redis_client.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            1,
+            lock_key,
+            lock_value,
+        )
+
 
 @app.get("/admin/sessions", dependencies=[Depends(auth)])
 def admin_sessions():

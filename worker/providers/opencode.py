@@ -15,6 +15,8 @@ from .base import (
     ExecutionResult,
     ProviderCapabilities,
     append_trace_event,
+    npm_cli_version_info,
+    run_npm_cli_update,
     trace_cli_streams,
     truncate_single_line,
     worker_trace_enabled,
@@ -423,3 +425,9 @@ class OpenCodeProvider(BaseCLIProvider):
         if operation == "delete" and session_id:
             return delete_opencode_session(session_id)
         raise ValueError(f"Unsupported OpenCode session operation: {operation}")
+
+    def get_version_info(self) -> dict[str, Any]:
+        return npm_cli_version_info(self.name, self.display_name, "opencode", "opencode-ai")
+
+    def update_cli(self) -> dict[str, Any]:
+        return run_npm_cli_update(self.name, self.display_name, "opencode", "opencode-ai")

@@ -17,7 +17,9 @@ from .base import (
     ExecutionResult,
     ProviderCapabilities,
     agent_network_enabled,
+    npm_cli_version_info,
     resolve_workspace_dir,
+    run_npm_cli_update,
     workspace_context,
 )
 from .mcp_sync import sync_codex_mcp_config
@@ -553,3 +555,9 @@ class CodexProvider(BaseCLIProvider):
             raise ValueError("Unsupported session operation")
         finally:
             _terminate_process(process)
+
+    def get_version_info(self) -> dict[str, Any]:
+        return npm_cli_version_info(self.name, self.display_name, "codex", "@openai/codex")
+
+    def update_cli(self) -> dict[str, Any]:
+        return run_npm_cli_update(self.name, self.display_name, "codex", "@openai/codex")

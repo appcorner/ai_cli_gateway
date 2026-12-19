@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
@@ -215,3 +217,147 @@ class BaseCLIProvider(ABC):
     ) -> Any:
         """Handle control operations: list, history, delete, usage."""
         raise ValueError(f"Unsupported operation '{operation}' for provider '{self.name}'")
+
+    def get_version_info(self) -> dict[str, Any]:
+        """Return current and latest CLI version metadata for this provider."""
+        return {
+            "provider": self.name,
+            "display_name": self.display_name,
+            "current_version": None,
+            "latest_version": None,
+            "update_available": False,
+            "can_update": False,
+            "package_name": None,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "error": f"Version check not implemented for {self.name}",
+        }
+
+    def update_cli(self) -> dict[str, Any]:
+        """Update the underlying CLI binary to the latest version."""
+        raise ValueError(f"Unsupported CLI update for provider '{self.name}'")
+
+
+_SEMVER_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
+
+
+def extract_version_string(text: str | None) -> str | None:
+    """Extract the first semver-like version string from CLI output."""
+    if not text:
+        return None
+    match = _SEMVER_RE.search(text)
+    if match:
+        return match.group(1)
+    first_line = text.strip().splitlines()[0].strip() if text.strip() else ""
+    return first_line[:64] if first_line else None
+
+
+def _parse_version_tuple(version: str | None) -> tuple[int, ...] | None:
+    if not version:
+        return None
+    core = version.lstrip("v").split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def is_newer_version(current: str | None, latest: str | None) -> bool:
+    """Return True when `latest` appears strictly newer than `current`."""
+    if not current or not latest:
+        return False
+    cur_t = _parse_version_tuple(current)
+    lat_t = _parse_version_tuple(latest)
+    if cur_t is not None and lat_t is not None:
+        return lat_t > cur_t
+    return current.strip().lstrip("v") != latest.strip().lstrip("v")
+
+
+def probe_cli_version(command: list[str], timeout: int = 15) -> str | None:
+    """Run a CLI version command and return the parsed version string."""
+    try:
+        proc = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+    return extract_version_string(combined)
+
+
+def probe_npm_latest_version(package_name: str, timeout: int = 20) -> str | None:
+    """Query npm registry for the latest version of a package."""
+    try:
+        proc = subprocess.run(
+            ["npm", "view", package_name, "version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return extract_version_string(proc.stdout or "")
+
+
+def npm_cli_version_info(
+    provider_name: str,
+    display_name: str,
+    binary: str,
+    package_name: str,
+) -> dict[str, Any]:
+    current = probe_cli_version([binary, "--version"])
+    latest = probe_npm_latest_version(package_name)
+    error = None
+    if not current:
+        error = f"Could not determine installed {binary} version"
+    return {
+        "provider": provider_name,
+        "display_name": display_name,
+        "current_version": current,
+        "latest_version": latest,
+        "update_available": is_newer_version(current, latest),
+        "can_update": True,
+        "package_name": package_name,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "error": error,
+    }
+
+
+def run_npm_cli_update(
+    provider_name: str,
+    display_name: str,
+    binary: str,
+    package_name: str,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    previous = probe_cli_version([binary, "--version"])
+    env = os.environ.copy()
+    env.setdefault("NPM_CONFIG_PREFIX", "/home/node/.npm-global")
+    proc = subprocess.run(
+        ["npm", "install", "-g", f"{package_name}@latest"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        detail = truncate_single_line(proc.stderr or proc.stdout or f"exit {proc.returncode}", 400)
+        raise RuntimeError(f"npm update failed for {package_name}: {detail}")
+    info = npm_cli_version_info(provider_name, display_name, binary, package_name)
+    current = info.get("current_version")
+    return {
+        **info,
+        "previous_version": previous,
+        "updated": bool(previous != current or proc.returncode == 0),
+        "output": truncate_single_line(proc.stdout or "", 300) or None,
+    }

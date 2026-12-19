@@ -18,6 +18,9 @@ from .base import (
     ProviderCapabilities,
     agent_network_enabled,
     append_trace_event,
+    extract_version_string,
+    is_newer_version,
+    probe_cli_version,
     trace_cli_streams,
     truncate_single_line,
     worker_trace_enabled,
@@ -805,3 +808,60 @@ class AgyProvider(BaseCLIProvider):
         mode: str = "agent",
     ) -> Any:
         return agy_session_control(operation, session_id=session_id)
+
+    def get_version_info(self) -> dict[str, Any]:
+        current = probe_cli_version(["agy", "--version"])
+        latest = None
+        try:
+            proc = subprocess.run(
+                ["agy", "update", "--check"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+            candidate = extract_version_string(combined)
+            if candidate and candidate != current:
+                latest = candidate
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return {
+            "provider": self.name,
+            "display_name": self.display_name,
+            "current_version": current,
+            "latest_version": latest,
+            "update_available": is_newer_version(current, latest),
+            "can_update": True,
+            "package_name": "antigravity-cli",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "error": None if current else "Could not determine installed agy version",
+        }
+
+    def update_cli(self) -> dict[str, Any]:
+        previous = probe_cli_version(["agy", "--version"])
+        install_dir = os.environ.get("AGY_INSTALL_DIR", "/home/node/.local/bin")
+        proc = subprocess.run(
+            [
+                "bash",
+                "-lc",
+                f'curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir "{install_dir}"',
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = truncate_single_line(proc.stderr or proc.stdout or f"exit {proc.returncode}", 400)
+            raise RuntimeError(f"agy update failed: {detail}")
+        info = self.get_version_info()
+        current = info.get("current_version")
+        return {
+            **info,
+            "previous_version": previous,
+            "updated": bool(previous != current or proc.returncode == 0),
+            "output": truncate_single_line(proc.stdout or "", 300) or None,
+        }

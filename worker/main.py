@@ -206,6 +206,15 @@ def control_loop(provider_name: str) -> None:
             try:
                 if operation == "models":
                     payload = {"result": provider.list_models()}
+                elif operation == "version":
+                    payload = {"result": provider.get_version_info()}
+                elif operation == "update":
+                    result = provider.update_cli()
+                    redis.delete(
+                        f"gateway:provider:{provider_name}:models",
+                        f"gateway:provider:{provider_name}:version",
+                    )
+                    payload = {"result": result}
                 else:
                     mode = request.get("mode", "agent")
                     session_id = request.get("session_id")

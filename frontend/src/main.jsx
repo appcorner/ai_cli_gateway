@@ -17,6 +17,7 @@ import {
   Download,
   PanelLeftClose,
   PanelLeftOpen,
+  ArrowUpCircle,
 } from 'lucide-react';
 import './style.css';
 
@@ -264,6 +265,10 @@ function App() {
   const [providers, setProviders] = useState(DEFAULT_PROVIDERS);
   const [usageByProvider, setUsageByProvider] = useState({});
   const [usageLoading, setUsageLoading] = useState({});
+  const [cliVersions, setCliVersions] = useState([]);
+  const [cliVersionsLoading, setCliVersionsLoading] = useState(false);
+  const [cliUpdating, setCliUpdating] = useState({});
+  const [cliUpdateNotice, setCliUpdateNotice] = useState({});
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
 
@@ -337,6 +342,9 @@ function App() {
     setToken('');
     setOverview(null);
     setUsageByProvider({});
+    setCliVersions([]);
+    setCliUpdating({});
+    setCliUpdateNotice({});
     setSessions([]);
     setChatMessages([]);
     setSessionId('');
@@ -456,6 +464,69 @@ function App() {
     [token, request, provider]
   );
 
+  const refreshCliVersions = useCallback(
+    async (forceRefresh = false) => {
+      if (!token) return;
+      setCliVersionsLoading(true);
+      try {
+        const suffix = forceRefresh ? '?refresh=true' : '';
+        const result = await request(`/admin/cli-versions${suffix}`);
+        setCliVersions(Array.isArray(result.versions) ? result.versions : []);
+      } catch (e) {
+        setError((prev) => prev || `Could not check CLI versions: ${e.message}`);
+      } finally {
+        setCliVersionsLoading(false);
+      }
+    },
+    [token, request]
+  );
+
+  const updateCliProvider = useCallback(
+    async (providerId) => {
+      if (!token || cliUpdating[providerId]) return;
+      setCliUpdating((prev) => ({ ...prev, [providerId]: true }));
+      setCliUpdateNotice((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      try {
+        const result = await request(
+          `/admin/cli-versions/${encodeURIComponent(providerId)}/update`,
+          { method: 'POST' }
+        );
+        setCliVersions((prev) => {
+          const exists = prev.some((item) => item.provider === providerId);
+          if (!exists) return [...prev, result];
+          return prev.map((item) =>
+            item.provider === providerId ? { ...item, ...result } : item
+          );
+        });
+        const prevVer = result.previous_version ? `v${result.previous_version}` : 'unknown';
+        const curVer = result.current_version ? `v${result.current_version}` : 'latest';
+        const msg =
+          result.previous_version && result.current_version && result.previous_version !== result.current_version
+            ? `Updated ${prevVer} → ${curVer}`
+            : `Already on ${curVer}`;
+        setCliUpdateNotice((prev) => ({
+          ...prev,
+          [providerId]: { type: 'ok', text: msg },
+        }));
+        if (providerId === provider) {
+          refreshModels(providerId);
+        }
+      } catch (e) {
+        setCliUpdateNotice((prev) => ({
+          ...prev,
+          [providerId]: { type: 'error', text: e.message },
+        }));
+      } finally {
+        setCliUpdating((prev) => ({ ...prev, [providerId]: false }));
+      }
+    },
+    [token, cliUpdating, request, provider, refreshModels]
+  );
+
   const refreshSessions = useCallback(async () => {
     if (!token) return;
     setSessionsLoading(true);
@@ -477,6 +548,7 @@ function App() {
     });
     refreshOverview();
     refreshSessions();
+    refreshCliVersions(false);
 
     const overviewTimer = setInterval(refreshOverview, 15000);
     const usageTimer = setInterval(() => refreshUsage('all'), 60000);
@@ -487,7 +559,7 @@ function App() {
       clearInterval(usageTimer);
       clearInterval(sessionTimer);
     };
-  }, [token, refreshProviders, refreshOverview, refreshUsage, refreshSessions]);
+  }, [token, refreshProviders, refreshOverview, refreshUsage, refreshSessions, refreshCliVersions]);
 
   useEffect(() => {
     if (!token) return;
@@ -961,6 +1033,7 @@ function App() {
                           refreshOverview(),
                           refreshUsage('all', items),
                           refreshSessions(),
+                          refreshCliVersions(true),
                         ]);
                       } finally {
                         setRefreshingAll(false);
@@ -1058,6 +1131,113 @@ function App() {
                   <strong>{sessions.length}</strong>
                   <small>{providers.map((p) => p.display_name).join(', ')}</small>
                 </article>
+              </section>
+
+              <section className="panel cli-versions-panel">
+                <div className="section-title">
+                  <h2>CLI Versions</h2>
+                  <div className="section-actions">
+                    <span className="muted">
+                      {cliVersionsLoading ? 'Checking…' : `${cliVersions.length} installed`}
+                    </span>
+                    <button
+                      type="button"
+                      className="secondary compact-btn"
+                      disabled={cliVersionsLoading}
+                      onClick={() => refreshCliVersions(true)}
+                    >
+                      <RefreshCw
+                        size={14}
+                        className={cliVersionsLoading ? 'spin' : ''}
+                      />
+                      Check Updates
+                    </button>
+                  </div>
+                </div>
+                {cliVersions.length === 0 ? (
+                  <p className="usage-note">
+                    {cliVersionsLoading
+                      ? 'Checking installed CLI versions…'
+                      : 'No CLI version data yet. Click Check Updates to inspect.'}
+                  </p>
+                ) : (
+                  <div className="cli-version-grid">
+                    {cliVersions.map((item) => {
+                      const isUpdating = !!cliUpdating[item.provider];
+                      const notice = cliUpdateNotice[item.provider];
+                      const hasUpdate = !!item.update_available;
+                      const label = item.display_name || getProviderLabel(item.provider);
+                      return (
+                        <article className="cli-version-card" key={item.provider}>
+                          <div className="cli-version-head">
+                            <div>
+                              <h3>{label}</h3>
+                              {item.package_name && (
+                                <small className="muted">{item.package_name}</small>
+                              )}
+                            </div>
+                            <span
+                              className={`cli-status-badge ${
+                                item.error
+                                  ? 'error'
+                                  : hasUpdate
+                                  ? 'outdated'
+                                  : 'current'
+                              }`}
+                            >
+                              {item.error
+                                ? 'Unknown'
+                                : hasUpdate
+                                ? 'Update available'
+                                : 'Up to date'}
+                            </span>
+                          </div>
+                          <div className="cli-version-meta">
+                            <div>
+                              <span className="muted">Installed</span>
+                              <strong>
+                                {item.current_version ? `v${item.current_version}` : '—'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="muted">Latest</span>
+                              <strong>
+                                {item.latest_version ? `v${item.latest_version}` : '—'}
+                              </strong>
+                            </div>
+                          </div>
+                          {item.error && (
+                            <p className="cli-version-msg error">{item.error}</p>
+                          )}
+                          {notice && (
+                            <p className={`cli-version-msg ${notice.type}`}>
+                              {notice.text}
+                            </p>
+                          )}
+                          <div className="cli-version-actions">
+                            <button
+                              type="button"
+                              className={hasUpdate ? 'compact-btn' : 'secondary compact-btn'}
+                              disabled={isUpdating || item.can_update === false}
+                              onClick={() => updateCliProvider(item.provider)}
+                            >
+                              {isUpdating ? (
+                                <RefreshCw size={14} className="spin" />
+                              ) : (
+                                <ArrowUpCircle size={14} />
+                              )}
+                              {isUpdating
+                                ? 'Updating…'
+                                : hasUpdate
+                                ? `Update to v${item.latest_version}`
+                                : 'Update to Latest'}
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
 
               {usageProviders.map((item) => {
