@@ -27,6 +27,11 @@ from .mcp_sync import sync_agy_mcp_config
 from .session_store import GatewaySessionStore
 
 AGY_SESSION_MESSAGE_LIMIT = 80
+AGY_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+AGY_STEP_TYPE_USER_INPUT = 14
+AGY_STEP_TYPE_PLANNER_RESPONSE = 15
 AGY_ALLOWED_TOOL_PERMISSIONS = frozenset({
     "request-review",
     "proceed-in-sandbox",
@@ -409,13 +414,214 @@ def run_agy_turn(
     return answer, conversation_id, envelope.get("usage") or {}
 
 
+def _decode_proto_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    end = len(buf)
+    while pos < end:
+        byte = buf[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("varint overflow")
+    raise ValueError("truncated varint")
+
+
+def _parse_proto_fields(buf: bytes) -> list[tuple[int, int, Any]]:
+    pos = 0
+    end = len(buf)
+    fields: list[tuple[int, int, Any]] = []
+    while pos < end:
+        tag, pos = _decode_proto_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ValueError("invalid field number")
+        if wire_type == 0:
+            val, pos = _decode_proto_varint(buf, pos)
+            fields.append((field_num, wire_type, val))
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise ValueError("truncated fixed64")
+            fields.append((field_num, wire_type, buf[pos:pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _decode_proto_varint(buf, pos)
+            if pos + length > end:
+                raise ValueError("truncated length-delimited field")
+            fields.append((field_num, wire_type, buf[pos:pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise ValueError("truncated fixed32")
+            fields.append((field_num, wire_type, buf[pos:pos + 4]))
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire_type}")
+    return fields
+
+
+def _proto_decode_utf8(raw: Any) -> str:
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _proto_timestamp_to_iso(meta_blob: bytes | None) -> str | None:
+    if not meta_blob:
+        return None
+    try:
+        fields = _parse_proto_fields(meta_blob)
+    except ValueError:
+        return None
+    # Prefer created_at (f1), fall back to completed_at (f8)
+    for target_field in (1, 8):
+        for fnum, wtype, val in fields:
+            if fnum == target_field and wtype == 2:
+                try:
+                    ts_fields = _parse_proto_fields(val)
+                except ValueError:
+                    continue
+                seconds = None
+                nanos = 0
+                for tfnum, twtype, tval in ts_fields:
+                    if tfnum == 1 and twtype == 0:
+                        seconds = tval
+                    elif tfnum == 2 and twtype == 0:
+                        nanos = tval
+                if seconds is not None and seconds > 0:
+                    try:
+                        dt = datetime.fromtimestamp(seconds + (nanos / 1e9), tz=timezone.utc)
+                        return dt.isoformat()
+                    except (OverflowError, OSError, ValueError):
+                        continue
+    return None
+
+
+def _extract_agy_step_message(
+    step_type: int,
+    metadata: bytes | None,
+    step_payload: bytes | None,
+) -> dict[str, Any] | None:
+    if not step_payload:
+        return None
+    try:
+        top_fields = _parse_proto_fields(step_payload)
+    except ValueError:
+        return None
+
+    created_at = _proto_timestamp_to_iso(metadata)
+    if not created_at:
+        for fnum, wtype, val in top_fields:
+            if fnum == 5 and wtype == 2:
+                created_at = _proto_timestamp_to_iso(val)
+                if created_at:
+                    break
+
+    if step_type == AGY_STEP_TYPE_USER_INPUT:
+        user_blob = next((val for fnum, wtype, val in top_fields if fnum == 19 and wtype == 2), None)
+        if not user_blob:
+            return None
+        try:
+            user_fields = _parse_proto_fields(user_blob)
+        except ValueError:
+            return None
+        text = ""
+        for fnum, wtype, val in user_fields:
+            if fnum == 2 and wtype == 2:
+                candidate = _proto_decode_utf8(val).strip()
+                if candidate:
+                    text = candidate
+                    break
+        if not text:
+            chunks: list[str] = []
+            for fnum, wtype, val in user_fields:
+                if fnum == 3 and wtype == 2:
+                    try:
+                        item_fields = _parse_proto_fields(val)
+                    except ValueError:
+                        continue
+                    for ifnum, iwtype, ival in item_fields:
+                        if ifnum == 1 and iwtype == 2:
+                            chunk = _proto_decode_utf8(ival)
+                            if chunk:
+                                chunks.append(chunk)
+            text = "".join(chunks).strip()
+        if not text:
+            return None
+        entry: dict[str, Any] = {"role": "user", "content": text}
+        if created_at:
+            entry["created_at"] = created_at
+        return entry
+
+    if step_type == AGY_STEP_TYPE_PLANNER_RESPONSE:
+        planner_blob = next((val for fnum, wtype, val in top_fields if fnum == 20 and wtype == 2), None)
+        if not planner_blob:
+            return None
+        try:
+            planner_fields = _parse_proto_fields(planner_blob)
+        except ValueError:
+            return None
+        response_text = ""
+        modified_text = ""
+        for fnum, wtype, val in planner_fields:
+            if fnum == 1 and wtype == 2 and not response_text:
+                response_text = _proto_decode_utf8(val).strip()
+            elif fnum == 8 and wtype == 2 and not modified_text:
+                modified_text = _proto_decode_utf8(val).strip()
+        text = response_text or modified_text
+        if not text:
+            return None
+        entry = {"role": "assistant", "content": text}
+        if created_at:
+            entry["created_at"] = created_at
+        return entry
+
+    return None
+
+
+def read_agy_session_history(session_id: str) -> dict[str, Any]:
+    """Read full conversation history from Antigravity's native SQLite DB, falling back to GatewaySessionStore."""
+    if AGY_UUID_RE.fullmatch(session_id):
+        session_db = os.path.join(agy_cli_home(), "conversations", session_id + ".db")
+        if os.path.isfile(session_db):
+            try:
+                connection = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=10)
+                try:
+                    rows = connection.execute(
+                        "SELECT step_type, metadata, step_payload FROM steps "
+                        "WHERE step_type IN (?, ?) ORDER BY idx ASC",
+                        (AGY_STEP_TYPE_USER_INPUT, AGY_STEP_TYPE_PLANNER_RESPONSE),
+                    ).fetchall()
+                finally:
+                    connection.close()
+                messages: list[dict[str, Any]] = []
+                for step_type, metadata, step_payload in rows:
+                    msg = _extract_agy_step_message(step_type, metadata, step_payload)
+                    if msg:
+                        messages.append(msg)
+                if messages:
+                    return {
+                        "id": session_id,
+                        "provider": "agy",
+                        "messages": messages,
+                        "source": "native",
+                    }
+            except sqlite3.Error as exc:
+                print(f"agy native history read failed for {session_id}: {exc}", flush=True)
+    return _SESSION_STORE.get_history("agy", session_id)
+
+
 def delete_agy_session(session_id: str) -> dict[str, Any]:
     # Antigravity does not expose a headless delete command. Remove this exact
     # conversation from its per-session SQLite store and picker index.
-    if not re.fullmatch(
-        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        session_id,
-    ):
+    if not AGY_UUID_RE.fullmatch(session_id):
         raise ValueError("Invalid Antigravity conversation ID")
     root = agy_cli_home()
     session_db = os.path.join(root, "conversations", session_id + ".db")
@@ -518,7 +724,7 @@ def agy_session_control(operation: str, session_id: str | None = None) -> Any:
             raise RuntimeError("agy usage response did not include model quota groups")
         return {"groups": groups, "fetched_at": datetime.now(timezone.utc).isoformat()}
     if operation == "history" and session_id:
-        return _SESSION_STORE.get_history("agy", session_id)
+        return read_agy_session_history(session_id)
     if operation == "delete" and session_id:
         return delete_agy_session(session_id)
     raise ValueError("Unsupported Antigravity session operation")

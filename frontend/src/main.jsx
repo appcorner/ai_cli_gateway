@@ -1423,9 +1423,10 @@ function App() {
                 <span className="muted">{filteredSessions.length} shown</span>
               </div>
               <p>
-                เลือก Continue เพื่อกลับไปคุยต่อใน CLI เดิม · Antigravity
-                transcript ที่ Gateway เก็บไว้แสดงได้เฉพาะข้อความที่ส่งผ่าน
-                Gateway
+                เลือก Continue เพื่อกลับไปคุยต่อใน CLI เดิม · ปุ่ม SQL / CSV
+                จะดึงประวัติเต็มตั้งแต่ต้นจาก storage ภายในของแต่ละ CLI
+                (Codex / Antigravity SQLite / OpenCode export) และ fallback
+                ไปที่ transcript ของ Gateway หากไม่พบไฟล์ต้นทาง
               </p>
 
               <div className="filter-bar">

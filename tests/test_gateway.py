@@ -152,6 +152,61 @@ class AgyWorkerTests(unittest.TestCase):
         self.assertEqual(history["provider"], "agy")
         self.assertEqual(history["messages"][0]["content"], "hello")
 
+    def test_agy_session_history_reads_native_sqlite_with_timestamps(self):
+        def _varint(val: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = val & 0x7F
+                val >>= 7
+                if val:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def _ld(fnum: int, data: bytes) -> bytes:
+            return _varint((fnum << 3) | 2) + _varint(len(data)) + data
+
+        def _vi(fnum: int, val: int) -> bytes:
+            return _varint((fnum << 3) | 0) + _varint(val)
+
+        session_id = "223e4567-e89b-42d3-a456-426614174000"
+        home = ROOT / "tests" / f"agy-history-fixture-{uuid.uuid4().hex}"
+        try:
+            cli_home = home / ".gemini" / "antigravity-cli"
+            conversations = cli_home / "conversations"
+            conversations.mkdir(parents=True)
+            session_db = conversations / f"{session_id}.db"
+
+            ts_user = _ld(1, _vi(1, 1772000000) + _vi(2, 500000000))
+            ts_ai = _ld(1, _vi(1, 1772000005) + _vi(2, 250000000))
+            user_payload = _vi(1, 14) + _ld(5, ts_user) + _ld(19, _ld(2, "สวัสดี มายด์".encode("utf-8")))
+            ai_payload = _vi(1, 15) + _ld(5, ts_ai) + _ld(20, _ld(1, "สวัสดีค่ะ มีอะไรให้ช่วยไหมคะ".encode("utf-8")))
+
+            with sqlite3.connect(session_db) as con:
+                con.execute(
+                    "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, "
+                    "status INTEGER, metadata BLOB, step_payload BLOB)"
+                )
+                con.execute("INSERT INTO steps VALUES (0, 14, 3, ?, ?)", (ts_user, user_payload))
+                con.execute("INSERT INTO steps VALUES (1, 98, 3, NULL, ?)", (b"",))
+                con.execute("INSERT INTO steps VALUES (2, 15, 3, ?, ?)", (ts_ai, ai_payload))
+
+            with patch.object(agy_provider, "agy_cli_home", return_value=str(cli_home)):
+                history = agy_provider.agy_session_control("history", session_id)
+
+            self.assertEqual(history["provider"], "agy")
+            self.assertEqual(history["source"], "native")
+            self.assertEqual(len(history["messages"]), 2)
+            self.assertEqual(history["messages"][0]["role"], "user")
+            self.assertEqual(history["messages"][0]["content"], "สวัสดี มายด์")
+            self.assertIn("2026-02-25", history["messages"][0]["created_at"])
+            self.assertEqual(history["messages"][1]["role"], "assistant")
+            self.assertEqual(history["messages"][1]["content"], "สวัสดีค่ะ มีอะไรให้ช่วยไหมคะ")
+            self.assertIn("2026-02-25", history["messages"][1]["created_at"])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
     def test_sessions_route_combines_providers(self):
         with patch.object(api, "API_KEY", "test-key"), \
                 patch.object(api, "session_control", side_effect=[
@@ -317,6 +372,54 @@ class OpenCodeWorkerTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args[0][0], ["opencode", "session", "delete", "ses_abc123"])
         remove_session.assert_called_once_with("ses_abc123")
+
+    def test_opencode_session_history_reads_native_export_and_falls_back(self):
+        export_payload = {
+            "info": {"id": "ses_abc123"},
+            "messages": [
+                {
+                    "info": {"id": "m1", "role": "user", "time": {"created": 1772000000000}},
+                    "parts": [
+                        {"type": "text", "text": "ถามคำถามแรก"},
+                        {"type": "text", "text": "internal injected", "synthetic": True},
+                    ],
+                },
+                {
+                    "info": {"id": "m2", "role": "assistant", "time": {"created": 1772000005000}},
+                    "parts": [
+                        {"type": "reasoning", "text": "thinking..."},
+                        {"type": "tool", "tool": "read"},
+                    ],
+                },
+                {
+                    "info": {"id": "m3", "role": "assistant", "time": {"created": 1772000010000}},
+                    "parts": [
+                        {"type": "text", "text": "คำตอบจาก OpenCode"},
+                    ],
+                },
+            ],
+        }
+        completed = type("Completed", (), {"returncode": 0, "stdout": json.dumps(export_payload), "stderr": ""})()
+        provider = opencode_provider.OpenCodeProvider(None)
+        with patch.object(opencode_provider.subprocess, "run", return_value=completed) as run:
+            history = provider.session_control("history", "ses_abc123")
+        self.assertEqual(run.call_args[0][0], ["opencode", "export", "ses_abc123"])
+        self.assertEqual(history["provider"], "opencode")
+        self.assertEqual(history["source"], "native")
+        self.assertEqual(len(history["messages"]), 2)
+        self.assertEqual(history["messages"][0]["role"], "user")
+        self.assertEqual(history["messages"][0]["content"], "ถามคำถามแรก")
+        self.assertIn("2026-02-25", history["messages"][0]["created_at"])
+        self.assertEqual(history["messages"][1]["role"], "assistant")
+        self.assertEqual(history["messages"][1]["content"], "คำตอบจาก OpenCode")
+
+        failed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": "not found"})()
+        with patch.object(opencode_provider.subprocess, "run", return_value=failed), \
+                patch.object(opencode_provider._SESSION_STORE, "read_index", return_value={
+                    "ses_abc123": {"messages": [{"role": "user", "content": "fallback"}]}
+                }):
+            fallback = provider.session_control("history", "ses_abc123")
+        self.assertEqual(fallback["messages"][0]["content"], "fallback")
 
 
 class _InMemoryRedis:

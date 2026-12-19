@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from .base import (
@@ -23,6 +24,7 @@ from .mcp_sync import sync_opencode_mcp_config
 from .session_store import GatewaySessionStore
 
 OPENCODE_SESSION_MESSAGE_LIMIT = 80
+OPENCODE_SESSION_ID_RE = re.compile(r"[a-zA-Z0-9_-]{4,128}")
 OPENCODE_BLOCKED_ENV = frozenset({
     "CODEX_HOME",
     "AGY_ADC_AUTH",
@@ -264,8 +266,88 @@ def run_opencode_turn(
     return answer, returned_session_id, usage
 
 
+def _opencode_epoch_to_iso(value: Any) -> str | None:
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    ts_seconds = value / 1000.0 if value > 1e11 else float(value)
+    try:
+        return datetime.fromtimestamp(ts_seconds, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_opencode_export_messages(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list):
+        return []
+    messages: list[dict[str, Any]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        info = item.get("info") if isinstance(item.get("info"), dict) else {}
+        role = info.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        parts = item.get("parts") if isinstance(item.get("parts"), list) else []
+        text_chunks: list[str] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") != "text":
+                continue
+            if part.get("synthetic") or part.get("ignored"):
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                text_chunks.append(text.strip())
+        content = "\n".join(text_chunks).strip()
+        if not content:
+            continue
+        entry: dict[str, Any] = {"role": role, "content": content}
+        time_info = info.get("time") if isinstance(info.get("time"), dict) else {}
+        created_at = _opencode_epoch_to_iso(time_info.get("created") or time_info.get("completed"))
+        if created_at:
+            entry["created_at"] = created_at
+        messages.append(entry)
+    return messages
+
+
+def read_opencode_session_history(session_id: str) -> dict[str, Any]:
+    """Read full conversation history via `opencode export <session_id>`, falling back to GatewaySessionStore."""
+    if OPENCODE_SESSION_ID_RE.fullmatch(session_id):
+        try:
+            process = subprocess.run(
+                ["opencode", "export", session_id],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                env=opencode_environment(),
+            )
+            stdout = (process.stdout or "").strip()
+            if process.returncode == 0 and stdout:
+                # Some CLI versions may print preamble lines before the JSON object.
+                json_start = stdout.find("{")
+                if json_start >= 0:
+                    payload = json.loads(stdout[json_start:])
+                    messages = _parse_opencode_export_messages(payload)
+                    if messages:
+                        return {
+                            "id": session_id,
+                            "provider": "opencode",
+                            "messages": messages,
+                            "source": "native",
+                        }
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            print(f"opencode native export failed for {session_id}: {exc}", flush=True)
+    return _SESSION_STORE.get_history("opencode", session_id)
+
+
 def delete_opencode_session(session_id: str) -> dict[str, Any]:
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,128}", session_id):
+    if not OPENCODE_SESSION_ID_RE.fullmatch(session_id):
         raise ValueError("Invalid OpenCode session ID")
     process = subprocess.run(
         ["opencode", "session", "delete", session_id],
@@ -337,7 +419,7 @@ class OpenCodeProvider(BaseCLIProvider):
         if operation == "list":
             return _SESSION_STORE.list_sessions()
         if operation == "history" and session_id:
-            return _SESSION_STORE.get_history("opencode", session_id)
+            return read_opencode_session_history(session_id)
         if operation == "delete" and session_id:
             return delete_opencode_session(session_id)
         raise ValueError(f"Unsupported OpenCode session operation: {operation}")
