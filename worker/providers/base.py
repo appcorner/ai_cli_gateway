@@ -278,13 +278,15 @@ class BaseCLIProvider(ABC):
 _SEMVER_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
 
 
-def extract_version_string(text: str | None) -> str | None:
+def extract_version_string(text: str | None, *, strict_semver: bool = False) -> str | None:
     """Extract the first semver-like version string from CLI output."""
     if not text:
         return None
     match = _SEMVER_RE.search(text)
     if match:
         return match.group(1)
+    if strict_semver:
+        return None
     first_line = text.strip().splitlines()[0].strip() if text.strip() else ""
     return first_line[:64] if first_line else None
 
@@ -305,9 +307,9 @@ def is_newer_version(current: str | None, latest: str | None) -> bool:
         return False
     cur_t = _parse_version_tuple(current)
     lat_t = _parse_version_tuple(latest)
-    if cur_t is not None and lat_t is not None:
-        return lat_t > cur_t
-    return current.strip().lstrip("v") != latest.strip().lstrip("v")
+    if cur_t is None or lat_t is None:
+        return False
+    return lat_t > cur_t
 
 
 def probe_cli_version(command: list[str], timeout: int = 15) -> str | None:
@@ -323,8 +325,10 @@ def probe_cli_version(command: list[str], timeout: int = 15) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if proc.returncode != 0:
+        return None
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-    return extract_version_string(combined)
+    return extract_version_string(combined, strict_semver=True) or extract_version_string(combined)
 
 
 def probe_npm_latest_version(package_name: str, timeout: int = 20) -> str | None:
@@ -342,7 +346,7 @@ def probe_npm_latest_version(package_name: str, timeout: int = 20) -> str | None
         return None
     if proc.returncode != 0:
         return None
-    return extract_version_string(proc.stdout or "")
+    return extract_version_string(proc.stdout or "", strict_semver=True)
 
 
 def npm_cli_version_info(

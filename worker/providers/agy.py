@@ -18,7 +18,6 @@ from .base import (
     ProviderCapabilities,
     agent_network_enabled,
     append_trace_event,
-    extract_version_string,
     is_newer_version,
     probe_cli_version,
     trace_cli_streams,
@@ -811,22 +810,9 @@ class AgyProvider(BaseCLIProvider):
 
     def get_version_info(self) -> dict[str, Any]:
         current = probe_cli_version(["agy", "--version"])
+        # `agy update` does not provide a `--check` flag to query the latest
+        # remote version without applying an update.
         latest = None
-        try:
-            proc = subprocess.run(
-                ["agy", "update", "--check"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-            candidate = extract_version_string(combined)
-            if candidate and candidate != current:
-                latest = candidate
-        except (OSError, subprocess.TimeoutExpired):
-            pass
         return {
             "provider": self.name,
             "display_name": self.display_name,

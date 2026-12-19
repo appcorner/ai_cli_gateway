@@ -1101,6 +1101,8 @@ class CliVersionAndUpdateTests(unittest.TestCase):
         self.assertTrue(is_newer_version("0.25.1", "0.26.0"))
         self.assertFalse(is_newer_version("0.26.0", "0.26.0"))
         self.assertFalse(is_newer_version("1.0.0", "0.9.9"))
+        self.assertFalse(is_newer_version("1.6.1", "flags provided but not defined: -check"))
+        self.assertIsNone(extract_version_string("flags provided but not defined: -check", strict_semver=True))
 
     def test_npm_version_info_and_update(self):
         from unittest import mock

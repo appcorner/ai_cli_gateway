@@ -1182,14 +1182,18 @@ function App() {
                                   ? 'error'
                                   : hasUpdate
                                   ? 'outdated'
-                                  : 'current'
+                                  : item.latest_version
+                                  ? 'current'
+                                  : 'unknown'
                               }`}
                             >
                               {item.error
                                 ? 'Unknown'
                                 : hasUpdate
                                 ? 'Update available'
-                                : 'Up to date'}
+                                : item.latest_version
+                                ? 'Up to date'
+                                : 'Installed'}
                             </span>
                           </div>
                           <div className="cli-version-meta">
@@ -1228,7 +1232,7 @@ function App() {
                               )}
                               {isUpdating
                                 ? 'Updating…'
-                                : hasUpdate
+                                : hasUpdate && item.latest_version
                                 ? `Update to v${item.latest_version}`
                                 : 'Update to Latest'}
                             </button>

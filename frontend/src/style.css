@@ -1144,6 +1144,11 @@ footer {
   color: #b42318;
 }
 
+.cli-status-badge.unknown {
+  background: #edf2f9;
+  color: #465872;
+}
+
 .cli-version-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
