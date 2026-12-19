@@ -24,6 +24,45 @@ Private Docker-based HTTP gateway for **one user**: n8n -> FastAPI -> Redis -> w
 
 Docker Engine/Compose v2, internet access from worker to OpenAI and Google, and an existing n8n Docker installation. For Codex use an account entitled to Codex CLI sign-in. For `agy`, sign in with a Google account; this gateway does not accept Gemini API keys or Google Cloud ADC as Antigravity authentication.
 
+## Automated setup from Git (Windows / Linux / VPS)
+
+Setup scripts are provided under `scripts/` to check prerequisites, clone/update the repository, initialize `.env` with a random `GATEWAY_API_KEY` (preserving any existing `.env` and Docker auth/workspace volumes on re-runs), build and start Docker Compose, verify `/health`, and optionally run interactive CLI sign-in.
+
+### Windows Desktop (PowerShell)
+
+```powershell
+# First-time setup (clones to $HOME\ai_cli_gateway)
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
+
+# Custom directory, auto-install Git/Docker Desktop via winget if missing, and open dashboard
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1 -InstallDir "D:\apps\ai_cli_gateway" -AutoInstallPrereqs -OpenBrowser
+
+# Update an existing installation (safe: keeps .env and auth volumes)
+powershell -ExecutionPolicy Bypass -File "$HOME\ai_cli_gateway\scripts\setup-windows.ps1"
+```
+
+Common flags: `-Branch <name>`, `-InstallDir <path>`, `-GatewayApiKey <key>`, `-EnabledProviders "codex,agy,opencode"`, `-NoCache`, `-SkipBuild`, `-SkipPull`, `-SkipLogin`, `-OpenBrowser`, `-AutoInstallPrereqs`.
+
+### Linux / VPS (Bash)
+
+```bash
+chmod +x ./scripts/setup-linux.sh
+
+# First-time setup (clones to $HOME/ai_cli_gateway)
+./scripts/setup-linux.sh
+
+# Auto-install Git and Docker Engine if missing, skip interactive login
+./scripts/setup-linux.sh --auto-install --skip-login
+
+# VPS deployment with docker-compose.vps.yml (creates external 'webproxy' network if missing)
+./scripts/setup-linux.sh --dir /opt/ai_cli_gateway --vps
+
+# Update an existing installation (safe: keeps .env and auth volumes)
+bash "$HOME/ai_cli_gateway/scripts/setup-linux.sh"
+```
+
+Common flags: `--branch <name>`, `--dir <path>`, `--api-key <key>`, `--providers codex,agy,opencode`, `--vps`, `--no-cache`, `--skip-build`, `--skip-pull`, `--skip-login`, `--auto-install`.
+
 ## Quick start
 
 ```bash
