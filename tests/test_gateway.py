@@ -1337,8 +1337,17 @@ class FileUploadAndAgyAttachmentTests(unittest.TestCase):
             )
             self.assertEqual(missing.status_code, 400)
 
-            # Non-agy provider rejected
-            wrong_provider = client.post(
+            # Upload MP4 video for capability check
+            up_vid = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+            )
+            self.assertEqual(up_vid.status_code, 201)
+            vid_id = up_vid.json()["id"]
+
+            # openai (codex) accepts image file_ids
+            codex_ok = client.post(
                 "/v1/chat/completions",
                 headers={"Authorization": "Bearer test-key"},
                 json={
@@ -1348,7 +1357,44 @@ class FileUploadAndAgyAttachmentTests(unittest.TestCase):
                     "messages": [{"role": "user", "content": "describe"}],
                 },
             )
-            self.assertEqual(wrong_provider.status_code, 400)
+            self.assertEqual(codex_ok.status_code, 200)
+            self.assertEqual(enqueued[-1]["provider"], "codex")
+            self.assertEqual(enqueued[-1]["attachments"][0]["id"], fid)
+
+            # openai (codex) rejects video file_ids
+            codex_vid = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "openai",
+                    "model": "openai-default",
+                    "file_ids": [vid_id],
+                    "messages": [{"role": "user", "content": "describe video"}],
+                },
+            )
+            self.assertEqual(codex_vid.status_code, 400)
+            self.assertIn("Video attachments are not supported", codex_vid.json()["detail"])
+
+            # opencode accepts both image and video file_ids
+            fake_registered = {
+                "codex": {"name": "codex", "capabilities": {"supports_attachments": True, "supports_video_attachments": False}},
+                "agy": {"name": "agy", "capabilities": {"supports_attachments": True, "supports_video_attachments": True}},
+                "opencode": {"name": "opencode", "capabilities": {"supports_attachments": True, "supports_video_attachments": True}},
+            }
+            with mock.patch.object(api, "get_registered_providers", return_value=fake_registered):
+                oc_ok = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer test-key"},
+                    json={
+                        "provider": "opencode",
+                        "model": "opencode-default",
+                        "file_ids": [fid, vid_id],
+                        "messages": [{"role": "user", "content": "describe both"}],
+                    },
+                )
+            self.assertEqual(oc_ok.status_code, 200)
+            self.assertEqual(enqueued[-1]["provider"], "opencode")
+            self.assertEqual([item["id"] for item in enqueued[-1]["attachments"]], [fid, vid_id])
 
     def test_worker_and_agy_stage_and_cleanup_attachments(self):
         from unittest import mock
@@ -1446,6 +1492,213 @@ class FileUploadAndAgyAttachmentTests(unittest.TestCase):
             self.assertEqual(seen_reqs[0].attachments, attachments)
             self.assertNotIn("attachments", fake_redis.hashes["gateway:job:job-w1"])
             self.assertEqual(fake_redis.hashes["gateway:job:job-w1"]["status"], "completed")
+
+    def test_codex_and_opencode_attachments_and_cleanup(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as work_dir:
+            img_path = os.path.join(src_dir, "photo.png")
+            vid_path = os.path.join(src_dir, "clip.mp4")
+            with open(img_path, "wb") as f:
+                f.write(b"fake-png")
+            with open(vid_path, "wb") as f:
+                f.write(b"fake-mp4")
+            img_att = [{
+                "id": "file_" + "b" * 32,
+                "filename": "my photo.png",
+                "content_type": "image/png",
+                "bytes": 8,
+                "path": img_path,
+            }]
+            vid_att = [{
+                "id": "file_" + "c" * 32,
+                "filename": "demo clip.mp4",
+                "content_type": "video/mp4",
+                "bytes": 8,
+                "path": vid_path,
+            }]
+
+            # 1) Codex ephemeral exec passes --image <staged_path> and cleans up
+            codex_seen = {}
+
+            def fake_codex_run(cmd, **_kwargs):
+                codex_seen["cmd"] = cmd
+                out_idx = cmd.index("--output-last-message") + 1
+                with open(cmd[out_idx], "w", encoding="utf-8") as f:
+                    f.write("codex saw image")
+                img_idx = cmd.index("--image") + 1
+                codex_seen["img_exists_during_run"] = os.path.isfile(cmd[img_idx])
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            codex = codex_provider.CodexProvider(redis_client=mock.Mock(), timeout_seconds=30)
+            with (
+                mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False),
+                mock.patch("providers.codex.subprocess.run", side_effect=fake_codex_run),
+            ):
+                res = codex._run_ephemeral_exec(
+                    "describe", None, "chat", 30, attachments=img_att, job_id="job-cx-1"
+                )
+            self.assertEqual(res.text, "codex saw image")
+            self.assertIn("--image", codex_seen["cmd"])
+            self.assertTrue(codex_seen["img_exists_during_run"])
+            self.assertFalse(os.path.exists(os.path.join(work_dir, ".gateway_attachments", "job-cx-1")))
+
+            # 2) Codex rejects video attachments
+            with mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False):
+                with self.assertRaisesRegex(RuntimeError, "Video attachments are not supported"):
+                    codex._run_ephemeral_exec(
+                        "describe video", None, "chat", 30, attachments=vid_att, job_id="job-cx-vid"
+                    )
+
+            # 3) Codex session turn sends localImage in turn/start input and cleans up
+            import queue as _queue
+            rpc_calls = []
+            incoming_q = _queue.Queue()
+
+            def fake_send_rpc(_proc, _incoming, _req_id, method, params, _notifications):
+                rpc_calls.append((method, params))
+                if method == "thread/start":
+                    return {"thread": {"id": "thr-img-1"}}
+                if method == "turn/start":
+                    img_items = [x for x in params["input"] if x.get("type") == "localImage"]
+                    codex_seen["session_img_exists"] = bool(img_items) and os.path.isfile(img_items[0]["path"])
+                    incoming_q.put(json.dumps({
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": "thr-img-1", "turnId": "turn-1", "delta": "session saw image"},
+                    }))
+                    incoming_q.put(json.dumps({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thr-img-1", "turn": {"id": "turn-1", "status": "completed"}},
+                    }))
+                    return {"turn": {"id": "turn-1"}}
+                raise AssertionError(f"Unexpected RPC: {method}")
+
+            fake_redis = mock.Mock()
+            fake_redis.set.return_value = True
+            codex_sess = codex_provider.CodexProvider(redis_client=fake_redis, timeout_seconds=30)
+            with (
+                mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False),
+                mock.patch.object(codex_provider, "initialized_app_server", return_value=(mock.Mock(), incoming_q)),
+                mock.patch.object(codex_provider, "send_rpc", side_effect=fake_send_rpc),
+                mock.patch.object(codex_provider, "_terminate_process"),
+            ):
+                text, tid = codex_sess._run_session_turn(
+                    "check image", None, store_session=True, mode="chat", attachments=img_att, job_id="job-cx-s1"
+                )
+            self.assertEqual(text, "session saw image")
+            self.assertEqual(tid, "thr-img-1")
+            turn_call = next(params for method, params in rpc_calls if method == "turn/start")
+            self.assertEqual(turn_call["input"][0], {"type": "text", "text": "check image"})
+            self.assertEqual(turn_call["input"][1]["type"], "localImage")
+            self.assertTrue(codex_seen["session_img_exists"])
+            self.assertFalse(os.path.exists(os.path.join(work_dir, ".gateway_attachments", "job-cx-s1")))
+
+            # 4) OpenCode passes --file for both image and video and cleans up
+            oc_seen = {}
+
+            def fake_oc_run(cmd, **_kwargs):
+                oc_seen["cmd"] = cmd
+                files = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--file"]
+                oc_seen["files"] = files
+                oc_seen["all_exist_during_run"] = all(os.path.isfile(p) for p in files)
+                out = json.dumps({"type": "text", "sessionID": "oc-1", "part": {"text": "opencode saw both"}})
+                return types.SimpleNamespace(returncode=0, stdout=out + "\n", stderr="")
+
+            with (
+                mock.patch.dict(os.environ, {"CLI_WORKSPACE_DIR": work_dir}, clear=False),
+                mock.patch("providers.opencode.subprocess.run", side_effect=fake_oc_run),
+            ):
+                answer, sid, _usage = opencode_provider.run_opencode_turn(
+                    "describe both", None, persist=True, mode="chat", job_id="job-oc-1", attachments=img_att + vid_att
+                )
+            self.assertEqual(answer, "opencode saw both")
+            self.assertEqual(sid, "oc-1")
+            self.assertEqual(len(oc_seen["files"]), 2)
+            self.assertTrue(oc_seen["all_exist_during_run"])
+            self.assertFalse(os.path.exists(os.path.join(work_dir, ".gateway_attachments", "job-oc-1")))
+
+    def test_image_jpg_cleanup_and_empty_prompt_handling(self):
+        import time as _time
+        from unittest import mock
+
+        store = {}
+        fake_redis = mock.Mock()
+        fake_redis.set.side_effect = lambda key, val, ex=None: store.__setitem__(key, val)
+        fake_redis.get.side_effect = lambda key: store.get(key)
+        fake_redis.delete.side_effect = lambda key: 1 if store.pop(key, None) is not None else 0
+        fake_redis.hgetall.return_value = {}
+
+        enqueued = []
+
+        def fake_enqueue(prompt, model, session_id=None, store_session=False,
+                         system_prompt=None, mode="chat", provider="codex", attachments=None):
+            enqueued.append({"prompt": prompt, "attachments": attachments})
+            return "job-empty-1"
+
+        def fake_fetch(_job_id):
+            return {"id": "job-empty-1", "status": "completed", "result": "ok"}
+
+        with (
+            tempfile.TemporaryDirectory() as upload_dir,
+            mock.patch.object(api, "API_KEY", "test-key"),
+            mock.patch.object(api, "UPLOAD_DIR", upload_dir),
+            mock.patch.object(common_module, "redis_client", fake_redis),
+            mock.patch.object(api, "enqueue", side_effect=fake_enqueue),
+            mock.patch.object(api, "fetch", side_effect=fake_fetch),
+        ):
+            # 1) cleanup_expired_uploads deletes only expired file_* entries
+            old_file = os.path.join(upload_dir, "file_" + "1" * 32 + ".png")
+            fresh_file = os.path.join(upload_dir, "file_" + "2" * 32 + ".png")
+            other_file = os.path.join(upload_dir, "keep.txt")
+            for p in (old_file, fresh_file, other_file):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+            old_mtime = _time.time() - 7200
+            os.utime(old_file, (old_mtime, old_mtime))
+            os.utime(other_file, (old_mtime, old_mtime))
+            removed = common_module.cleanup_expired_uploads(upload_dir, ttl_seconds=3600)
+            self.assertEqual(removed, 1)
+            self.assertFalse(os.path.exists(old_file))
+            self.assertTrue(os.path.exists(fresh_file))
+            self.assertTrue(os.path.exists(other_file))
+
+            client = TestClient(api.app)
+
+            # 2) image/jpg without file extension is accepted and normalized to image/jpeg
+            up_jpg = client.post(
+                "/v1/files",
+                headers={"Authorization": "Bearer test-key"},
+                files={"file": ("upload", b"\xff\xd8\xff\xe0jpg", "image/jpg")},
+            )
+            self.assertEqual(up_jpg.status_code, 201)
+            jpg_meta = up_jpg.json()
+            self.assertEqual(jpg_meta["content_type"], "image/jpeg")
+
+            # 3) Empty prompt WITH file_ids falls back to default inspection prompt
+            ok = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "agy",
+                    "model": "agy-default",
+                    "file_ids": [jpg_meta["id"]],
+                    "messages": [{"role": "user", "content": ""}],
+                },
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(enqueued[-1]["prompt"], "Please inspect the attached file(s).")
+
+            # 4) Empty prompt WITHOUT file_ids returns 400
+            bad = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "provider": "agy",
+                    "model": "agy-default",
+                    "messages": [{"role": "user", "content": "   "}],
+                },
+            )
+            self.assertEqual(bad.status_code, 400)
 
 
 if __name__ == "__main__":

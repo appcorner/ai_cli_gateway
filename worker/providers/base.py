@@ -174,6 +174,7 @@ class ProviderCapabilities:
     supports_usage_quota: bool = False
     supports_model_discovery: bool = True
     supports_attachments: bool = False
+    supports_video_attachments: bool = False
     session_list_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -187,6 +188,7 @@ class ProviderCapabilities:
             "supports_usage_quota": self.supports_usage_quota,
             "supports_model_discovery": self.supports_model_discovery,
             "supports_attachments": self.supports_attachments,
+            "supports_video_attachments": self.supports_video_attachments,
             "session_list_modes": list(self.session_list_modes),
         }
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -179,6 +181,7 @@ def run_opencode_turn(
     *,
     job_id: str | None = None,
     trace_events: list[dict[str, Any]] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str | None, dict[str, Any]]:
     formatted_prompt = prompt
     if system_prompt:
@@ -187,49 +190,74 @@ def run_opencode_turn(
     trace_enabled = worker_trace_enabled()
     cli_start = time.monotonic()
     with workspace_context("opencode-job-", tempfile.TemporaryDirectory) as workdir:
-        resolved_model = resolve_opencode_model(model)
-        command = ["opencode", "run", "--format", "json"]
-        if mode == "chat":
-            command.append("--pure")
-        if resolved_model:
-            command.extend(["--model", resolved_model])
-        if session_id:
-            command.extend(["--session", session_id])
-        safe_command = [*command, "--", "<prompt>"]
-        command.extend(["--", formatted_prompt])
+        staging_dir: str | None = None
+        try:
+            resolved_model = resolve_opencode_model(model)
+            command = ["opencode", "run", "--format", "json"]
+            if mode == "chat":
+                command.append("--pure")
+            if resolved_model:
+                command.extend(["--model", resolved_model])
+            if session_id:
+                command.extend(["--session", session_id])
+            if attachments:
+                staging_dir = os.path.join(
+                    workdir,
+                    ".gateway_attachments",
+                    f"{job_id or uuid.uuid4().hex}",
+                )
+                os.makedirs(staging_dir, exist_ok=True)
+                for idx, item in enumerate(attachments, start=1):
+                    src_path = item.get("path")
+                    if not isinstance(src_path, str) or not os.path.isfile(src_path):
+                        raise RuntimeError(
+                            f"Attachment file not found: {item.get('filename') or item.get('id') or src_path}"
+                        )
+                    base = os.path.basename((item.get("filename") or os.path.basename(src_path)).replace("\\", "/")).strip()
+                    safe_name = (re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or "file")[:120]
+                    staged_path = os.path.join(staging_dir, f"{idx:02d}_{safe_name}")
+                    shutil.copy2(src_path, staged_path)
+                    command.extend(["--file", staged_path])
+            safe_command = [*command, "--", "<prompt>"]
+            command.extend(["--", formatted_prompt])
 
-        append_trace_event(
-            trace_events,
-            "cli_start",
-            provider="opencode",
-            mode=mode,
-            model=resolved_model or "default",
-            persist=persist,
-            resume=bool(session_id),
-            workspace=workdir,
-            command=safe_command,
-            prompt_chars=len(prompt),
-            system_prompt_chars=len(system_prompt or ""),
-        )
-        if trace_enabled:
-            print(
-                f"trace job={job_id or '-'} provider=opencode stage=cli_start mode={mode} "
-                f"model={resolved_model or 'default'} persist={persist} resume={bool(session_id)} "
-                f"workspace={workdir} prompt_chars={len(prompt)} "
-                f"system_chars={len(system_prompt or '')} cmd={json.dumps(safe_command)}",
-                flush=True,
+            append_trace_event(
+                trace_events,
+                "cli_start",
+                provider="opencode",
+                mode=mode,
+                model=resolved_model or "default",
+                persist=persist,
+                resume=bool(session_id),
+                workspace=workdir,
+                command=safe_command,
+                prompt_chars=len(prompt),
+                system_prompt_chars=len(system_prompt or ""),
+                attachment_count=len(attachments or ()),
             )
+            if trace_enabled:
+                print(
+                    f"trace job={job_id or '-'} provider=opencode stage=cli_start mode={mode} "
+                    f"model={resolved_model or 'default'} persist={persist} resume={bool(session_id)} "
+                    f"workspace={workdir} prompt_chars={len(prompt)} "
+                    f"system_chars={len(system_prompt or '')} attachments={len(attachments or ())} "
+                    f"cmd={json.dumps(safe_command)}",
+                    flush=True,
+                )
 
-        process = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=timeout + 30,
-            check=False,
-            env=opencode_environment(mode),
-        )
+            process = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 30,
+                check=False,
+                env=opencode_environment(mode),
+            )
+        finally:
+            if staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     duration_ms = int((time.monotonic() - cli_start) * 1000)
     stdout_text = getattr(process, "stdout", "") or ""
@@ -379,6 +407,8 @@ class OpenCodeProvider(BaseCLIProvider):
         supports_session_delete=True,
         supports_usage_quota=False,
         supports_model_discovery=True,
+        supports_attachments=True,
+        supports_video_attachments=True,
     )
 
     def startup_init(self) -> None:
@@ -397,12 +427,20 @@ class OpenCodeProvider(BaseCLIProvider):
             timeout=timeout,
             job_id=req.job_id,
             trace_events=req.trace_events,
+            attachments=req.attachments or None,
         )
         if returned_session_id and persist:
+            recorded_prompt = req.prompt
+            if req.attachments:
+                names = ", ".join(
+                    str(item.get("filename") or item.get("id") or "file")
+                    for item in req.attachments
+                )
+                recorded_prompt = f"[Attached: {names}]\n{req.prompt}"
             _SESSION_STORE.record_turn(
                 "opencode",
                 returned_session_id,
-                req.prompt,
+                recorded_prompt,
                 answer,
                 req.model,
                 req.mode,

@@ -16,6 +16,8 @@ from .common import (
     JOB_TTL_SECONDS,
     UPLOAD_DIR,
     UPLOAD_MAX_BYTES,
+    UPLOAD_TTL_SECONDS,
+    cleanup_expired_uploads,
     control_request,
     delete_upload_record,
     enqueue,
@@ -243,7 +245,8 @@ def _resolve_media_type(filename: str, content_type: str | None) -> tuple[str, s
     normalized_ct = (content_type or "").split(";", 1)[0].strip().lower()
     ext = os.path.splitext(filename)[1].lower()
     if normalized_ct in ALLOWED_MEDIA_MIME_TYPES:
-        return normalized_ct, ext if ext in ALLOWED_MEDIA_EXTENSIONS else ALLOWED_MEDIA_MIME_TYPES[normalized_ct]
+        canonical_ct = "image/jpeg" if normalized_ct == "image/jpg" else normalized_ct
+        return canonical_ct, ext if ext in ALLOWED_MEDIA_EXTENSIONS else ALLOWED_MEDIA_MIME_TYPES[normalized_ct]
     if ext in ALLOWED_MEDIA_EXTENSIONS:
         return ALLOWED_MEDIA_EXTENSIONS[ext], ext
     raise HTTPException(
@@ -255,8 +258,19 @@ def _resolve_media_type(filename: str, content_type: str | None) -> tuple[str, s
 def _resolve_attachments(file_ids: list[str] | None, provider: str) -> list[dict[str, Any]]:
     if not file_ids:
         return []
-    if provider != "agy":
-        raise HTTPException(400, "File attachments are currently supported only for the agy provider")
+    registered = get_registered_providers()
+    caps = (registered.get(provider) or {}).get("capabilities") or {}
+    supports_attachments = caps.get("supports_attachments")
+    if supports_attachments is None:
+        supports_attachments = provider in ("agy", "codex", "opencode")
+    if not supports_attachments:
+        raise HTTPException(
+            400,
+            f"File attachments are not supported for provider '{_public_provider_id(provider)}'",
+        )
+    supports_video = caps.get("supports_video_attachments")
+    if supports_video is None:
+        supports_video = provider in ("agy", "opencode")
     seen: set[str] = set()
     resolved: list[dict[str, Any]] = []
     for raw_id in file_ids:
@@ -269,10 +283,16 @@ def _resolve_attachments(file_ids: list[str] | None, provider: str) -> list[dict
         record = get_upload_record(fid)
         if not record or not isinstance(record.get("path"), str) or not os.path.isfile(record["path"]):
             raise HTTPException(400, f"Invalid or expired file_id: {fid}")
+        content_type = record.get("content_type") or "application/octet-stream"
+        if content_type.startswith("video/") and not supports_video:
+            raise HTTPException(
+                400,
+                f"Video attachments are not supported for provider '{_public_provider_id(provider)}'; please attach images only or use agy/opencode",
+            )
         resolved.append({
             "id": record["id"],
             "filename": record.get("filename") or os.path.basename(record["path"]),
-            "content_type": record.get("content_type") or "application/octet-stream",
+            "content_type": content_type,
             "bytes": int(record.get("bytes") or 0),
             "path": record["path"],
         })
@@ -285,6 +305,7 @@ async def upload_file(file: UploadFile = File(...)):
     resolved_mime, ext = _resolve_media_type(safe_name, file.content_type)
     file_id = f"file_{uuid.uuid4().hex}"
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    await asyncio.to_thread(cleanup_expired_uploads, UPLOAD_DIR, UPLOAD_TTL_SECONDS)
     dest_path = os.path.join(UPLOAD_DIR, f"{file_id}{ext}")
     total_bytes = 0
     chunk_size = 1024 * 1024
@@ -400,6 +421,11 @@ async def chat(req: ChatRequest):
     if len(prompt) > 60000:
         raise HTTPException(413, "Conversation too long")
     attachments = await asyncio.to_thread(_resolve_attachments, req.file_ids, provider)
+    if not prompt.strip():
+        if attachments:
+            prompt = "Please inspect the attached file(s)."
+        else:
+            raise HTTPException(400, "Message content cannot be empty")
     if attachments:
         job_id = await asyncio.to_thread(enqueue, prompt, model, req.session_id,
                                          req.store_session, system_prompt, mode, provider,

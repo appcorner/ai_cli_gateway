@@ -20,6 +20,7 @@ PROVIDERS_REGISTRY_KEY = "gateway:providers:registry"
 ALLOWED_MEDIA_MIME_TYPES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
     "video/mp4": ".mp4",
@@ -61,7 +62,8 @@ DEFAULT_PROVIDER_DESCRIPTORS = {
             "supports_session_delete": True,
             "supports_usage_quota": True,
             "supports_model_discovery": True,
-            "supports_attachments": False,
+            "supports_attachments": True,
+            "supports_video_attachments": False,
             "session_list_modes": ["agent", "chat"],
         },
     },
@@ -78,6 +80,7 @@ DEFAULT_PROVIDER_DESCRIPTORS = {
             "supports_usage_quota": True,
             "supports_model_discovery": True,
             "supports_attachments": True,
+            "supports_video_attachments": True,
             "session_list_modes": [],
         },
     },
@@ -146,6 +149,34 @@ def delete_upload_record(file_id: str) -> bool:
         except OSError:
             pass
     return deleted or (record is not None)
+
+
+def cleanup_expired_uploads(
+    upload_dir: str | None = None,
+    ttl_seconds: int | None = None,
+) -> int:
+    target_dir = upload_dir or UPLOAD_DIR
+    ttl = UPLOAD_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    if not os.path.isdir(target_dir):
+        return 0
+    cutoff = time.time() - max(0, ttl)
+    removed = 0
+    try:
+        entries = list(os.scandir(target_dir))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith("file_"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                os.remove(entry.path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def enqueue(prompt: str, model: str | None, session_id: str | None = None,

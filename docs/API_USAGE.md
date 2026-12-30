@@ -133,7 +133,13 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8088/v1/jobs/$($job.id)" -Headers $head
 - **คุยต่อเนื่องหลายรอบ (Multi-turn)**: ส่ง `store_session: true` ในรอบแรก แล้วนำ `session_id` มาใช้ต่อในรอบถัดไป โดยระบุ `mode` ให้ตรงเดิมเสมอ
 - **งานที่ต้องการให้ CLI เรียก tools / skills / plugins ของตัวเอง**: ใช้ `mode: "agent"` (Normal)
 
-## 6. การส่งรูปภาพหรือวิดีโอ (Upload -> `file_ids`, รองรับเฉพาะ `agy`)
+## 6. การส่งรูปภาพหรือวิดีโอ (Upload -> `file_ids`)
+
+ความสามารถตาม provider:
+
+- **`agy`**: รองรับทั้ง **รูปภาพและวิดีโอ** (คัดลอกไฟล์เข้า workspace ให้ `agy` อ่านด้วย `read_file`)
+- **`openai` (`codex`)**: รองรับเฉพาะ **รูปภาพ** (หากแนบวิดีโอจะตอบ `400`) — ส่งเข้า CLI ผ่าน `--image` หรือ `localImage` ในโหมด session
+- **`opencode`**: รองรับการแนบทั้ง **รูปภาพและวิดีโอ** ส่งตรงเข้า CLI ผ่าน `--file` (ขึ้นอยู่กับโมเดลปลายทางที่เลือกว่ารองรับสื่อชนิดใด)
 
 ขั้นตอนมี 2 สเต็ป:
 
@@ -163,7 +169,7 @@ curl -X POST http://localhost:8088/v1/files \
 }
 ```
 
-2. **ส่งข้อความพร้อม `file_ids`** ไปที่ `POST /v1/chat/completions` (หรือ `POST /v1/jobs`) โดยใช้ provider `agy`
+2. **ส่งข้อความพร้อม `file_ids`** ไปที่ `POST /v1/chat/completions` (หรือ `POST /v1/jobs`) โดยระบุ `provider` (`agy`, `openai`, หรือ `opencode`)
 
 ```bash
 curl -X POST http://localhost:8088/v1/chat/completions \

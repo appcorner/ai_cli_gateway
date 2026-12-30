@@ -43,7 +43,8 @@ const DEFAULT_PROVIDERS = [
       supports_session_delete: true,
       supports_usage_quota: true,
       supports_model_discovery: true,
-      supports_attachments: false,
+      supports_attachments: true,
+      supports_video_attachments: false,
     },
   },
   {
@@ -60,6 +61,7 @@ const DEFAULT_PROVIDERS = [
       supports_usage_quota: true,
       supports_model_discovery: true,
       supports_attachments: true,
+      supports_video_attachments: true,
     },
   },
 ];
@@ -627,14 +629,38 @@ function App() {
   }, []);
 
   const canAttach = Boolean(
-    currentCaps.supports_attachments || provider === 'agy'
+    currentCaps.supports_attachments ??
+      (provider === 'agy' || provider === 'openai' || provider === 'opencode')
+  );
+  const canAttachVideo = Boolean(
+    currentCaps.supports_video_attachments ?? provider !== 'openai'
   );
 
   useEffect(() => {
     if (!canAttach && pendingAttachments.length > 0) {
       clearPendingAttachments();
+      return;
     }
-  }, [canAttach, pendingAttachments.length, clearPendingAttachments]);
+    if (!canAttachVideo && pendingAttachments.some((item) => item.content_type?.startsWith('video/'))) {
+      const removed = [];
+      setPendingAttachments((current) =>
+        current.filter((item) => {
+          if (item.content_type?.startsWith('video/')) {
+            if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+            removed.push(item.id);
+            return false;
+          }
+          return true;
+        })
+      );
+      removed.forEach((fid) => {
+        request(`/v1/files/${fid}`, { method: 'DELETE' }).catch(() => {});
+      });
+      if (removed.length > 0) {
+        setError('Removed video attachment(s) because the selected provider supports images only.');
+      }
+    }
+  }, [canAttach, canAttachVideo, pendingAttachments, clearPendingAttachments, request]);
 
   const startSession = () => {
     setSessionId('');
@@ -1710,7 +1736,7 @@ function App() {
                       ref={fileInputRef}
                       type="file"
                       multiple
-                      accept="image/*,video/*"
+                      accept={canAttachVideo ? 'image/*,video/*' : 'image/*'}
                       style={{ display: 'none' }}
                       onChange={(e) => uploadSelectedFiles(e.target.files)}
                     />
@@ -1719,8 +1745,12 @@ function App() {
                       className="secondary attach-btn"
                       disabled={sending || uploadingFiles}
                       onClick={() => fileInputRef.current?.click()}
-                      title="Attach image or video (uploaded to /v1/files)"
-                      aria-label="Attach image or video"
+                      title={
+                        canAttachVideo
+                          ? 'Attach image or video (uploaded to /v1/files)'
+                          : 'Attach image (this provider supports images only)'
+                      }
+                      aria-label={canAttachVideo ? 'Attach image or video' : 'Attach image'}
                     >
                       <Paperclip size={17} />
                     </button>

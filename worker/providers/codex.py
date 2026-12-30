@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -197,11 +199,48 @@ class CodexProvider(BaseCLIProvider):
         supports_session_delete=True,
         supports_usage_quota=True,
         supports_model_discovery=True,
+        supports_attachments=True,
+        supports_video_attachments=False,
         session_list_modes=("agent", "chat"),
     )
 
     def startup_init(self) -> None:
         sync_codex_mcp_config(CODEX_HOME)
+
+    @staticmethod
+    def _stage_codex_images(
+        workdir: str,
+        attachments: list[dict[str, Any]] | None,
+        job_id: str | None = None,
+    ) -> tuple[str | None, list[str]]:
+        if not attachments:
+            return None, []
+        for item in attachments:
+            mime = str(item.get("content_type") or "").lower()
+            if mime.startswith("video/"):
+                raise RuntimeError(
+                    f"Video attachments are not supported by codex: {item.get('filename') or item.get('id') or 'video'}"
+                )
+            src_path = item.get("path")
+            if not isinstance(src_path, str) or not os.path.isfile(src_path):
+                raise RuntimeError(
+                    f"Attachment file not found: {item.get('filename') or item.get('id') or src_path}"
+                )
+        staging_dir = os.path.join(
+            workdir,
+            ".gateway_attachments",
+            f"{job_id or uuid.uuid4().hex}",
+        )
+        os.makedirs(staging_dir, exist_ok=True)
+        staged_paths: list[str] = []
+        for idx, item in enumerate(attachments, start=1):
+            src_path = item["path"]
+            base = os.path.basename((item.get("filename") or os.path.basename(src_path)).replace("\\", "/")).strip()
+            safe_name = (re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or "image")[:120]
+            staged_path = os.path.join(staging_dir, f"{idx:02d}_{safe_name}")
+            shutil.copy2(src_path, staged_path)
+            staged_paths.append(staged_path)
+        return staging_dir, staged_paths
 
     def execute_turn(self, req: ExecutionRequest) -> ExecutionResult:
         timeout = req.timeout_seconds or self.timeout
@@ -215,45 +254,68 @@ class CodexProvider(BaseCLIProvider):
                 req.store_session,
                 req.mode,
                 timeout,
+                attachments=req.attachments or None,
+                job_id=req.job_id,
             )
             if not persistent_session:
                 session_id = None
             if not text:
                 raise RuntimeError("Codex returned no answer")
             return ExecutionResult(text=text, session_id=session_id)
-        return self._run_ephemeral_exec(req.prompt, req.model, req.mode, timeout)
+        return self._run_ephemeral_exec(
+            req.prompt,
+            req.model,
+            req.mode,
+            timeout,
+            attachments=req.attachments or None,
+            job_id=req.job_id,
+        )
 
     def _run_ephemeral_exec(
-        self, prompt: str, model: str | None, mode: str, timeout: int
+        self,
+        prompt: str,
+        model: str | None,
+        mode: str,
+        timeout: int,
+        attachments: list[dict[str, Any]] | None = None,
+        job_id: str | None = None,
     ) -> ExecutionResult:
         with workspace_context("codex-job-", tempfile.TemporaryDirectory) as workdir, \
                 tempfile.TemporaryDirectory(prefix="codex-out-") as outdir:
-            outfile = os.path.join(outdir, "answer.txt")
-            sandbox = "read-only" if mode == "chat" else _codex_agent_sandbox()
-            cmd = [
-                "codex", "exec", "--json", "--ephemeral", "--sandbox", sandbox,
-                "--skip-git-repo-check", "--output-last-message", outfile,
-            ]
-            env = codex_environment(mode)
-            if mode == "chat":
-                cmd.extend(["--ignore-user-config", *chat_config_args()])
-            else:
-                cmd.extend(["-c", 'approval_policy="never"'])
-                if agent_network_enabled():
-                    cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
-            if model:
-                cmd.extend(["--model", model])
-            cmd.append("-")
-            p = subprocess.run(
-                cmd,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                cwd=workdir,
-                timeout=timeout,
-                check=False,
-                env=env | {"CI": "1"},
-            )
+            staging_dir: str | None = None
+            try:
+                staging_dir, staged_images = self._stage_codex_images(workdir, attachments, job_id)
+                outfile = os.path.join(outdir, "answer.txt")
+                sandbox = "read-only" if mode == "chat" else _codex_agent_sandbox()
+                cmd = [
+                    "codex", "exec", "--json", "--ephemeral", "--sandbox", sandbox,
+                    "--skip-git-repo-check", "--output-last-message", outfile,
+                ]
+                env = codex_environment(mode)
+                if mode == "chat":
+                    cmd.extend(["--ignore-user-config", *chat_config_args()])
+                else:
+                    cmd.extend(["-c", 'approval_policy="never"'])
+                    if agent_network_enabled():
+                        cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
+                if model:
+                    cmd.extend(["--model", model])
+                for img_path in staged_images:
+                    cmd.extend(["--image", img_path])
+                cmd.append("-")
+                p = subprocess.run(
+                    cmd,
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    cwd=workdir,
+                    timeout=timeout,
+                    check=False,
+                    env=env | {"CI": "1"},
+                )
+            finally:
+                if staging_dir:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
             # Parse and discard CLI event output; it can contain prompt or response text.
             for line in p.stdout.splitlines():
                 try:
@@ -284,6 +346,8 @@ class CodexProvider(BaseCLIProvider):
         store_session: bool = False,
         mode: str = "agent",
         timeout: int | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        job_id: str | None = None,
     ) -> tuple[str, str]:
         timeout = timeout or self.timeout
         lock_key = f"codex:session:lock:{session_id}" if session_id else None
@@ -299,10 +363,12 @@ class CodexProvider(BaseCLIProvider):
             if not locked:
                 raise TimeoutError("Session is busy")
         process = None
+        staging_dir: str | None = None
         notifications: list[dict[str, Any]] = []
         try:
             process, incoming = initialized_app_server(mode)
             cwd = resolve_workspace_dir() or "/work"
+            staging_dir, staged_images = self._stage_codex_images(cwd, attachments, job_id)
             sandbox = "read-only" if mode == "chat" else _codex_agent_sandbox()
             safety: dict[str, Any] = {"cwd": cwd, "sandbox": sandbox, "approvalPolicy": "never"}
             if session_id:
@@ -328,9 +394,12 @@ class CodexProvider(BaseCLIProvider):
                 if not self.redis.set(lock_key, lock_value, nx=True, ex=timeout + 120):
                     raise RuntimeError("New session is unexpectedly locked")
                 locked = True
+            turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for img_path in staged_images:
+                turn_input.append({"type": "localImage", "path": img_path})
             turn_params: dict[str, Any] = {
                 "threadId": session_id,
-                "input": [{"type": "text", "text": prompt}],
+                "input": turn_input,
             }
             if model:
                 turn_params["model"] = model
@@ -377,6 +446,8 @@ class CodexProvider(BaseCLIProvider):
                     return "".join(answer).strip(), session_id
             raise TimeoutError("Codex session turn timed out")
         finally:
+            if staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
             _terminate_process(process)
             if locked and lock_key:
                 self.redis.eval(
